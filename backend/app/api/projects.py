@@ -13,7 +13,13 @@ from pydantic import BaseModel
 from app.core.validators import validate_project_id
 from app.database.client import get_database
 from app.database.models import ProjectRecord
-from app.services.env_detector import mask_env_vars, validate_env_vars
+from app.services.env_detector import (
+    MASK,
+    mask_env_vars,
+    sanitize_suggested_env_vars,
+    scrub_isolation_text,
+    validate_env_vars,
+)
 from app.services.git_import_service import GitImportService, build_project_file_tree
 from app.services.project_service import ProjectService
 
@@ -99,9 +105,14 @@ class ProjectResponse(BaseModel):
             file_count=record.file_count,
             repo_size_bytes=record.repo_size_bytes,
             env_vars=mask_env_vars(getattr(record, "env_vars", None)),
-            suggested_env_vars=getattr(record, "suggested_env_vars", None) or [],
+            suggested_env_vars=sanitize_suggested_env_vars(
+                getattr(record, "suggested_env_vars", None),
+                getattr(record, "env_vars", None),
+            ),
             isolation_failure_class=getattr(record, "isolation_failure_class", None),
-            isolation_fix_hint=getattr(record, "isolation_fix_hint", None),
+            isolation_fix_hint=scrub_isolation_text(
+                getattr(record, "isolation_fix_hint", None), getattr(record, "env_vars", None)
+            ) or None,
             created_at=record.created_at.isoformat(),
             updated_at=record.updated_at.isoformat(),
         )
@@ -244,7 +255,7 @@ async def update_project_env(
     existing = getattr(record, "env_vars", None) or {}
     merged: dict[str, str] = {}
     for k, v in cleaned.items():
-        if v == "••••••••" and k in existing:
+        if v == MASK and k in existing:
             merged[k] = existing[k]
         else:
             merged[k] = v

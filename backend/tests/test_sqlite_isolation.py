@@ -195,7 +195,7 @@ class TestDiagnosticsAndFailureHandling:
             return_value=(False, {"probed_paths": ["/health"], "last_status_code": 502, "last_error": "Bad Gateway"})
         )
 
-        with patch("app.services.job_service.adapt_workspace_for_sqlite") as mock_adapt:
+        with patch("app.services.isolation_runner.adapt_workspace_for_sqlite") as mock_adapt:
             mock_adapt.return_value = SQLiteDetectionResult(detected=True, compatible=True, env_vars={})
             await service._run_isolation_job("job-1", project_record.id)
 

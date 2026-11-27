@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import logging
 import time
+import traceback
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 import anyio
 
@@ -24,7 +26,8 @@ from app.isolation.workspace import WorkspaceManager
 from app.services.env_detector import (
     classify_isolation_failure,
     detect_env_vars_from_logs,
-    redact_project_env_values,
+    sanitize_suggested_env_vars,
+    scrub_isolation_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -39,6 +42,7 @@ async def execute_isolation_steps(
     is_cancelled_fn: Callable[[], Awaitable[bool]] | None = None,
     on_stage_fn: Callable[[str], Awaitable[None]] | None = None,
     scan_id: str | None = None,
+    health_check_fn: Callable[[int], Awaitable[tuple[bool, dict[str, Any]]]] | None = None,
 ) -> ProjectRecord:
     """
     Execute full isolation lifecycle with async discipline:
@@ -48,6 +52,13 @@ async def execute_isolation_steps(
       4. Proxy startup (off event loop)
       5. Health checking (off event loop)
       6. Error handling & teardown (off event loop)
+
+    ``health_check_fn(proxy_port)`` optionally replaces the blocking health wait
+    (JobService uses it for a cancellable async poll). It returns (healthy, diagnostics).
+
+    This is the single isolation implementation: the manual Isolate job (JobService)
+    and the Autopilot pipeline both run through it, so project env vars, failure
+    classification and secret redaction behave identically on both paths.
     """
     validate_project_id(project_id)
     set_log_context(project_id=project_id, stage="isolation")
@@ -179,14 +190,21 @@ async def execute_isolation_steps(
 
         # ── Step 5: Health check via proxy ────────────────────────────
         await _transition("health_check")
-        healthy = await anyio.to_thread.run_sync(
-            docker_manager.wait_for_healthy,
-            proxy_port,
-            None,
-            container_id,
-        )
+        if health_check_fn is not None:
+            healthy, diag = await health_check_fn(proxy_port)
+        else:
+            healthy = await anyio.to_thread.run_sync(
+                docker_manager.wait_for_healthy,
+                proxy_port,
+                None,
+                container_id,
+            )
+            diag = docker_manager.get_last_health_diagnostics() if not healthy else {}
+        if not isinstance(diag, dict):
+            diag = {}
         if not healthy:
-            diag = docker_manager.get_last_health_diagnostics()
+            if is_cancelled_fn and await is_cancelled_fn():
+                return record
             diag_parts = []
             if diag.get("probed_paths"):
                 diag_parts.append(f"probed {', '.join(diag['probed_paths'])}")
@@ -228,13 +246,21 @@ async def execute_isolation_steps(
 
     except (IsolationError, Exception) as exc:
         elapsed = time.monotonic() - start_time
-        error_msg = str(exc)
+        proj_env = dict(getattr(record, "env_vars", None) or {})
+
+        def _scrub(text: str | None) -> str:
+            return scrub_isolation_text(text, proj_env)
+
+        # Everything below the exception line is redacted BEFORE it is logged, persisted
+        # or returned: configured env values (any key name) plus the C5.2 scrubbers.
+        error_msg = _scrub(str(exc))
+        tb_text = _scrub("".join(traceback.format_exception(exc)))
         logger.error(
-            "Isolation failed for project %s after %.2fs: %s",
+            "Isolation failed for project %s after %.2fs: %s\n%s",
             project_id[:8],
             elapsed,
             error_msg,
-            exc_info=True,
+            tb_text,
             extra={
                 "event": "pipeline.stage.failed",
                 "stage": "isolation",
@@ -247,8 +273,8 @@ async def execute_isolation_steps(
         proxy_logs: str | None = None
         if container_id:
             try:
-                target_logs = await anyio.to_thread.run_sync(
-                    docker_manager.get_logs, container_id
+                target_logs = _scrub(
+                    await anyio.to_thread.run_sync(docker_manager.get_logs, container_id)
                 )
                 if target_logs and target_logs.strip():
                     logger.info(
@@ -262,12 +288,15 @@ async def execute_isolation_steps(
                     )
             except Exception as log_err:
                 logger.warning(
-                    "Could not retrieve target logs before cleanup: %s", log_err
+                    "Could not retrieve target logs before cleanup: %s",
+                    _scrub(str(log_err)),
                 )
         if record and record.proxy_container_id:
             try:
-                proxy_logs = await anyio.to_thread.run_sync(
-                    docker_manager.get_logs, record.proxy_container_id
+                proxy_logs = _scrub(
+                    await anyio.to_thread.run_sync(
+                        docker_manager.get_logs, record.proxy_container_id
+                    )
                 )
                 if proxy_logs and proxy_logs.strip():
                     logger.info(
@@ -281,7 +310,8 @@ async def execute_isolation_steps(
                     )
             except Exception as log_err:
                 logger.warning(
-                    "Could not retrieve proxy logs before cleanup: %s", log_err
+                    "Could not retrieve proxy logs before cleanup: %s",
+                    _scrub(str(log_err)),
                 )
 
         full_error_msg = error_msg
@@ -296,19 +326,24 @@ async def execute_isolation_steps(
             tail = "\n".join(proxy_logs.strip().splitlines()[-30:])
             full_error_msg = f"{error_msg}\n\nProxy container logs:\n{tail}"
 
-        proj_env = getattr(record, "env_vars", None) or {}
-        full_error_msg = redact_project_env_values(full_error_msg, proj_env)
+        full_error_msg = _scrub(full_error_msg)
         diag = (
             docker_manager.get_last_health_diagnostics()
             if hasattr(docker_manager, "get_last_health_diagnostics")
             else {}
         )
+        if not isinstance(diag, dict):
+            diag = {}
         failure_class, last_exc_line, fix_hint = classify_isolation_failure(
             error_msg,
             target_logs,
             container_exited=bool(diag.get("container_exited")),
         )
-        detected_suggestions = detect_env_vars_from_logs(target_logs)
+        last_exc_line = _scrub(last_exc_line)
+        fix_hint = _scrub(fix_hint)
+        detected_suggestions = sanitize_suggested_env_vars(
+            detect_env_vars_from_logs(target_logs), proj_env
+        )
         if detected_suggestions and record is not None:
             existing_names = {
                 s.get("name")
@@ -351,7 +386,7 @@ async def execute_isolation_steps(
             record.isolation_status = IsolationStatus.IMPORT_FAILED
             record.isolation_error = full_error_msg[:2000]
             record.isolation_failure_class = failure_class
-            record.isolation_fix_hint = (
+            record.isolation_fix_hint = _scrub(
                 f"{fix_hint} (Last error: {last_exc_line})"
                 if last_exc_line
                 else fix_hint

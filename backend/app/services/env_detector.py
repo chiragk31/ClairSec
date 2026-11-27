@@ -13,7 +13,25 @@ ENV_KEY_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 MAX_ENV_ENTRIES = 32
 MAX_ENV_VALUE_LEN = 4096
 
-_SECRET_KEY_TOKENS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PWD", "CREDENTIAL", "AUTH")
+_SECRET_KEY_TOKENS = (
+    "KEY", "TOKEN", "SECRET", "PASSWORD", "PWD", "CREDENTIAL", "AUTH",
+    "DSN", "URL", "URI", "DATABASE", "STRIPE", "PRIVATE", "CERT", "SALT",
+    "COOKIE", "SESSION", "BEARER", "CONN",
+)
+
+MASK = "•" * 8  # "••••••••"; the Flutter client sends this back to mean "unchanged"
+
+# Explicit non-secret allowlist: only these keys, or plain boolean/small-integer
+# literals, are ever shown unmasked in an API response. Everything else is masked.
+SAFE_ENV_KEYS = frozenset(
+    {
+        "DEBUG", "LOG_LEVEL", "ENV", "ENVIRONMENT", "APP_ENV", "PORT", "HOST",
+        "TZ", "LANG", "WORKERS", "PYTHONUNBUFFERED", "NYANIFY_LAB",
+    }
+)
+_SAFE_LITERAL_RE = re.compile(r"^(true|false|yes|no|on|off|\d{1,5})$", re.IGNORECASE)
+_URL_PASSWORD_RE = re.compile(r"://[^:/@\s]*:([^@\s]+)@")
+MIN_REDACT_LEN = 4
 
 # Log patterns
 _REQUIRES_KV_RE = re.compile(r"requires\s+([A-Z_][A-Z0-9_]*)\s*=\s*([^\s'\",;]+)", re.IGNORECASE)
@@ -51,24 +69,87 @@ def validate_env_vars(env_vars: dict[str, Any]) -> dict[str, str]:
     return cleaned
 
 
+def is_safe_env_value(key: str, value: str) -> bool:
+    """True only for the explicit non-secret allowlist (never for secret-looking keys)."""
+    if is_secret_env_key(key):
+        return False
+    return key.upper() in SAFE_ENV_KEYS or bool(_SAFE_LITERAL_RE.match(value or ""))
+
+
 def mask_env_vars(env_vars: dict[str, str] | None) -> dict[str, str]:
-    """Mask secret-looking environment variable values for API/UI/log display."""
+    """Mask environment variable values for API/UI display (mask by default).
+
+    Only allowlisted keys or plain boolean/integer literals are returned in clear.
+    """
     if not env_vars:
         return {}
     return {
-        k: ("••••••••" if is_secret_env_key(k) and v else v)
+        k: (v if (not v or is_safe_env_value(k, v)) else MASK)
         for k, v in env_vars.items()
     }
 
 
+def _redactable_values(env_vars: dict[str, str] | None) -> list[tuple[str, str]]:
+    """Every configured value (len >= 4) that must never reach a log/DB/response."""
+    pairs: dict[str, str] = {}
+    for k, v in (env_vars or {}).items():
+        if not isinstance(v, str) or len(v) < MIN_REDACT_LEN:
+            continue
+        # Harmless literals (true/8000) would mangle logs; secret-looking keys always count.
+        if not is_secret_env_key(k) and _SAFE_LITERAL_RE.match(v):
+            continue
+        pairs.setdefault(v, k)
+        # The password inside a connection string must also vanish on its own.
+        for m in _URL_PASSWORD_RE.finditer(v):
+            if len(m.group(1)) >= MIN_REDACT_LEN:
+                pairs.setdefault(m.group(1), k)
+    return sorted(pairs.items(), key=lambda kv: len(kv[0]), reverse=True)
+
+
 def redact_project_env_values(text: str, env_vars: dict[str, str] | None) -> str:
-    """Scrub any secret-looking project env values from logs/events/reports."""
+    """Value-based scrub of EVERY configured env value (len >= 4), whatever its key name."""
     if not text or not env_vars:
         return text
     out = text
-    for k, v in env_vars.items():
-        if is_secret_env_key(k) and v and len(v) >= 4:
-            out = out.replace(v, f"<redacted:{k}>")
+    for v, k in _redactable_values(env_vars):
+        out = out.replace(v, f"<redacted:{k}>")
+    return out
+
+
+def scrub_isolation_text(text: str | None, env_vars: dict[str, str] | None = None) -> str:
+    """Project-env value redaction followed by the general C5.2 secret scrubber.
+
+    Apply to anything about a target container that is logged, persisted or returned.
+    """
+    if not text:
+        return text or ""
+    from app.llm.redaction import redact_secrets  # lazy: avoid import cycles
+
+    return redact_secrets(redact_project_env_values(text, env_vars))
+
+
+def sanitize_suggested_env_vars(
+    suggestions: list[dict[str, Any]] | None,
+    env_vars: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return suggestions that are safe to persist or return from an API.
+
+    Values for secret-looking keys are dropped (the user must type them), and every
+    other value goes through the project-env + C5.2 scrubbers.
+    """
+    out: list[dict[str, Any]] = []
+    for item in suggestions or []:
+        if not isinstance(item, dict):
+            continue
+        clean = dict(item)
+        name = str(clean.get("name", ""))
+        value = str(clean.get("suggested_value") or "")
+        if value and is_secret_env_key(name):
+            clean["suggested_value"] = ""
+            clean["value_hidden"] = True
+        else:
+            clean["suggested_value"] = scrub_isolation_text(value, env_vars)
+        out.append(clean)
     return out
 
 
@@ -108,7 +189,7 @@ def detect_env_vars_from_logs(logs: str | None) -> list[dict[str, Any]]:
                 "required": True,
             }
 
-    return list(found.values())
+    return sanitize_suggested_env_vars(list(found.values()))
 
 
 def detect_env_vars_from_source(project_dir: Path | str) -> list[dict[str, Any]]:
@@ -212,7 +293,7 @@ def detect_env_vars_from_source(project_dir: Path | str) -> list[dict[str, Any]]
                                     {"name": var_name, "suggested_value": "", "source": py_file.name, "required": True},
                                 )
 
-    return list(found.values())
+    return sanitize_suggested_env_vars(list(found.values()))
 
 
 def classify_isolation_failure(

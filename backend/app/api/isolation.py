@@ -13,6 +13,7 @@ from app.core.validators import validate_project_id
 from app.database.client import get_database
 from app.database.models import ProjectRecord
 from app.isolation.errors import IsolationError
+from app.services.env_detector import sanitize_suggested_env_vars, scrub_isolation_text
 from app.services.isolation_service import IsolationService
 from app.services.job_service import JobService
 
@@ -44,10 +45,20 @@ class IsolationStatusResponse(BaseModel):
             workspace_path=record.workspace_path,
             container_id=record.container_id,
             container_name=record.container_name,
-            isolation_error=record.isolation_error,
+            isolation_error=(
+                scrub_isolation_text(record.isolation_error, getattr(record, "env_vars", None))
+                if record.isolation_error
+                else None
+            ),
             isolation_failure_class=getattr(record, "isolation_failure_class", None),
-            isolation_fix_hint=getattr(record, "isolation_fix_hint", None),
-            suggested_env_vars=getattr(record, "suggested_env_vars", None) or [],
+            isolation_fix_hint=scrub_isolation_text(
+                getattr(record, "isolation_fix_hint", None), getattr(record, "env_vars", None)
+            )
+            or None,
+            suggested_env_vars=sanitize_suggested_env_vars(
+                getattr(record, "suggested_env_vars", None),
+                getattr(record, "env_vars", None),
+            ),
         )
 
 
@@ -185,4 +196,7 @@ async def get_logs(
             detail="No container is associated with this project.",
         )
     logs = service.get_logs(record.container_id)
-    return LogsResponse(project_id=project_id, logs=logs)
+    return LogsResponse(
+        project_id=project_id,
+        logs=scrub_isolation_text(logs, getattr(record, "env_vars", None)),
+    )
