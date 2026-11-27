@@ -9,6 +9,8 @@ import '../routing/app_router.dart';
 import '../theme/tokens.dart';
 import '../theme/theme_provider.dart';
 import '../../features/wizard/first_run_wizard.dart';
+import '../../features/projects/widgets/autopilot_dialog.dart';
+import '../../providers/autopilot_provider.dart';
 import '../../providers/projects_provider.dart';
 import '../../providers/readiness_provider.dart';
 import '../../services/health_service.dart';
@@ -326,6 +328,31 @@ class _AppShellState extends ConsumerState<AppShell> with WidgetsBindingObserver
                         ),
                       ),
                       const SizedBox(width: ClairSpacing.md),
+                      // Minimised Autopilot progress chip
+                      Builder(
+                        builder: (ctx) {
+                          final ap = ref.watch(autopilotProvider);
+                          if (ap.pipelineId == null || !ap.minimised || ap.project == null) {
+                            return const SizedBox.shrink();
+                          }
+                          return Padding(
+                            padding: const EdgeInsets.only(right: ClairSpacing.sm),
+                            child: ActionChip(
+                              avatar: Icon(Icons.bolt, size: 15, color: tokens.accent),
+                              label: Text(
+                                'Autopilot: ${ap.activeStageLabel} · ${ap.totalElapsedSeconds}s',
+                              ),
+                              onPressed: () {
+                                ref.read(autopilotProvider.notifier).restore();
+                                showDialog<void>(
+                                  context: ctx,
+                                  builder: (_) => AutopilotDialog(project: ap.project!),
+                                );
+                              },
+                            ),
+                          );
+                        },
+                      ),
                       // Experience mode badge
                       readiness.when(
                         data: (r) => Row(

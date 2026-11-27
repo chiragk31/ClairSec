@@ -84,4 +84,8 @@ class ProjectsService {
     final response = await apiClient.get('/api/pipelines/$pipelineId');
     return Map<String, dynamic>.from(response.data);
   }
+
+  Future<void> cancelPipeline(String pipelineId) async {
+    await apiClient.post('/api/pipelines/$pipelineId/cancel');
+  }
 }
