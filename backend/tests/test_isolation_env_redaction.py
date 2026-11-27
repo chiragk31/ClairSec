@@ -139,17 +139,27 @@ def stores(monkeypatch, tmp_path):
         lambda cid: CRASH_LOGS if cid == "target_cid" else "502 Bad Gateway"
     )
     docker.get_last_health_diagnostics.return_value = {"container_exited": True}
-    monkeypatch.setattr(DockerManager, "__init__", lambda self, *a, **k: None)
-    for name in (
-        "image_tag",
-        "build_image",
-        "start_container",
-        "start_proxy",
-        "get_logs",
-        "cleanup_all",
-        "get_last_health_diagnostics",
-    ):
-        monkeypatch.setattr(DockerManager, name, getattr(docker, name))
+    # test_isolation.py reloads app.isolation.docker_manager, so services may hold an older
+    # DockerManager class object than a fresh import: patch every class in circulation.
+    import sys
+
+    classes = {DockerManager}
+    for mod in ("app.services.isolation_service", "app.services.job_service", "app.services.isolation_runner"):
+        cls = getattr(sys.modules.get(mod), "DockerManager", None)
+        if cls is not None:
+            classes.add(cls)
+    for cls in classes:
+        monkeypatch.setattr(cls, "__init__", lambda self, *a, **k: None)
+        for name in (
+            "image_tag",
+            "build_image",
+            "start_container",
+            "start_proxy",
+            "get_logs",
+            "cleanup_all",
+            "get_last_health_diagnostics",
+        ):
+            monkeypatch.setattr(cls, name, getattr(docker, name))
     monkeypatch.setattr(WorkspaceManager, "create_scan_workspace", lambda self, pid, src: ws)
     monkeypatch.setattr(WorkspaceManager, "get_project_root", lambda self, pid: tmp_path / "nope")
     monkeypatch.setattr(WorkspaceManager, "cleanup_workspace", lambda self, pid: None)
