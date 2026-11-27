@@ -584,7 +584,21 @@ class _NavTile extends StatefulWidget {
 }
 
 class _NavTileState extends State<_NavTile> {
-  bool _hovered = false;
+  final ValueNotifier<bool> _hovered = ValueNotifier<bool>(false);
+
+  @override
+  void dispose() {
+    _hovered.dispose();
+    super.dispose();
+  }
+
+  void _setHovered(bool value) {
+    Future.microtask(() {
+      if (mounted && _hovered.value != value) {
+        _hovered.value = value;
+      }
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -592,8 +606,8 @@ class _NavTileState extends State<_NavTile> {
     final active = widget.isActive;
 
     Widget tile = MouseRegion(
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
+      onEnter: (_) => _setHovered(true),
+      onExit: (_) => _setHovered(false),
       child: GestureDetector(
         onTap: () {
           context.go(widget.item.route);
@@ -601,26 +615,30 @@ class _NavTileState extends State<_NavTile> {
             Navigator.of(context).pop();
           }
         },
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 120),
-          margin: ClairInsets.y1,
-          padding: EdgeInsets.symmetric(
-            horizontal: widget.isCollapsed ? 0 : ClairSpacing.md,
-            vertical: ClairSpacing.sm,
-          ),
-          decoration: BoxDecoration(
-            color: active
-                ? tokens.accentMuted
-                : _hovered
-                    ? tokens.surfaceRaised
-                    : Colors.transparent,
-            borderRadius: BorderRadius.circular(ClairRadius.sm),
-            border: Border.all(
-              color: active ? tokens.accent.withValues(alpha: 0.35) : Colors.transparent,
-              width: 1,
+        child: ValueListenableBuilder<bool>(
+          valueListenable: _hovered,
+          builder: (context, hovered, child) => AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
+            margin: ClairInsets.y1,
+            padding: EdgeInsets.symmetric(
+              horizontal: widget.isCollapsed ? 0 : ClairSpacing.md,
+              vertical: ClairSpacing.sm,
             ),
+            decoration: BoxDecoration(
+              color: active
+                  ? tokens.accentMuted
+                  : hovered
+                      ? tokens.surfaceRaised
+                      : Colors.transparent,
+              borderRadius: BorderRadius.circular(ClairRadius.sm),
+              border: Border.all(
+                color: active ? tokens.accent.withValues(alpha: 0.35) : Colors.transparent,
+                width: 1,
+              ),
+            ),
+            alignment: widget.isCollapsed ? Alignment.center : Alignment.centerLeft,
+            child: child,
           ),
-          alignment: widget.isCollapsed ? Alignment.center : Alignment.centerLeft,
           child: Row(
             mainAxisAlignment: widget.isCollapsed ? MainAxisAlignment.center : MainAxisAlignment.start,
             children: [

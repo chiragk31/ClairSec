@@ -30,74 +30,94 @@ class CsCard extends StatefulWidget {
 }
 
 class _CsCardState extends State<CsCard> {
-  bool _hovered = false;
+  final ValueNotifier<bool> _hovered = ValueNotifier<bool>(false);
+
+  @override
+  void dispose() {
+    _hovered.dispose();
+    super.dispose();
+  }
+
+  void _setHovered(bool value) {
+    Future.microtask(() {
+      if (mounted && _hovered.value != value) {
+        _hovered.value = value;
+      }
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
     final tokens = context.tokens;
-    final bg = widget.backgroundColor ?? (_hovered && widget.onTap != null ? tokens.surfaceRaised : tokens.surface);
-    final borderCol = widget.borderColor ?? (_hovered && widget.onTap != null ? tokens.accent : tokens.border);
 
-    Widget content = Container(
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(ClairRadius.md),
-        border: Border.all(color: borderCol, width: 1),
-      ),
-      padding: widget.padding,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (widget.title != null || widget.trailing != null) ...[
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      if (widget.title != null)
-                        Text(
-                          widget.title!,
-                          style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                                color: tokens.textPrimary,
-                              ),
-                        ),
-                      if (widget.subtitle != null) ...[
-                        const SizedBox(height: ClairSpacing.xs),
-                        Text(
-                          widget.subtitle!,
-                          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                                color: tokens.textSecondary,
-                              ),
-                        ),
+    Widget buildCard(bool hovered) {
+      final bg = widget.backgroundColor ?? (hovered && widget.onTap != null ? tokens.surfaceRaised : tokens.surface);
+      final borderCol = widget.borderColor ?? (hovered && widget.onTap != null ? tokens.accent : tokens.border);
+
+      return Container(
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(ClairRadius.md),
+          border: Border.all(color: borderCol, width: 1),
+        ),
+        padding: widget.padding,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (widget.title != null || widget.trailing != null) ...[
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (widget.title != null)
+                          Text(
+                            widget.title!,
+                            style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                                  color: tokens.textPrimary,
+                                ),
+                          ),
+                        if (widget.subtitle != null) ...[
+                          const SizedBox(height: ClairSpacing.xs),
+                          Text(
+                            widget.subtitle!,
+                            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                  color: tokens.textSecondary,
+                                ),
+                          ),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
-                ),
-                if (widget.trailing != null) widget.trailing!,
-              ],
-            ),
-            const SizedBox(height: ClairSpacing.md),
+                  if (widget.trailing != null) widget.trailing!,
+                ],
+              ),
+              const SizedBox(height: ClairSpacing.md),
+            ],
+            widget.child,
           ],
-          widget.child,
-        ],
-      ),
-    );
-
-    if (widget.onTap != null) {
-      content = MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: GestureDetector(
-          onTap: widget.onTap,
-          child: content,
         ),
       );
     }
 
-    return content;
+    if (widget.onTap != null) {
+      return MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => _setHovered(true),
+        onExit: (_) => _setHovered(false),
+        child: GestureDetector(
+          onTap: widget.onTap,
+          child: ValueListenableBuilder<bool>(
+            valueListenable: _hovered,
+            builder: (context, hovered, _) => buildCard(hovered),
+          ),
+        ),
+      );
+    }
+
+    return buildCard(false);
   }
 }
