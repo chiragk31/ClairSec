@@ -132,6 +132,18 @@ class ProjectRecord(BaseModel):
     Treated as untrusted text (may come from Docker build output).
     """
 
+    isolation_failure_class: str | None = None
+    """Classified failure: build_failed | app_crashed_on_startup | network_or_proxy_error | app_not_listening."""
+
+    isolation_fix_hint: str | None = None
+    """Plain-language fix hint derived from failure classification and logs."""
+
+    env_vars: dict[str, str] = Field(default_factory=dict)
+    """Per-project environment variables passed only to this project's target container."""
+
+    suggested_env_vars: list[dict[str, Any]] = Field(default_factory=list)
+    """Auto-detected environment variable suggestions requiring user confirmation."""
+
     # ── Phase V3 fields: Git & GitHub import (FEATURES.md F2) ─────────────────
     commit_sha: str | None = None
     authorization_affirmed: bool = False

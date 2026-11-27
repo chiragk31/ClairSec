@@ -4,7 +4,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/theme/tokens.dart';
+import '../../../models/isolation.dart';
 import '../../../providers/isolation_provider.dart';
+import '../../../providers/projects_provider.dart';
 import 'run_scan_button.dart';
 
 /// Isolation lifecycle controls for a project card (Phase 3 / 3.5).
@@ -36,6 +38,127 @@ class _IsolationControlsState extends ConsumerState<IsolationControls> {
   void dispose() {
     _pollTimer?.cancel();
     super.dispose();
+  }
+
+  Future<void> _openEnvDialog(List<Map<String, dynamic>> suggestions) async {
+    final svc = ref.read(projectsServiceProvider);
+    final projJson = await svc.getProjectJson(widget.projectId);
+    final current = (projJson['env_vars'] as Map?)?.map(
+          (k, v) => MapEntry(k.toString(), v.toString()),
+        ) ??
+        <String, String>{};
+    if (!mounted) return;
+    final entries = current.entries
+        .map((e) => (
+              TextEditingController(text: e.key),
+              TextEditingController(text: e.value),
+            ))
+        .toList();
+    if (entries.isEmpty && suggestions.isNotEmpty) {
+      for (final s in suggestions) {
+        entries.add((
+          TextEditingController(text: (s['name'] ?? '').toString()),
+          TextEditingController(text: (s['suggested_value'] ?? '').toString()),
+        ));
+      }
+    }
+    final saved = await showDialog<Map<String, String>>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlgState) => AlertDialog(
+          title: const Text('Project Environment Variables'),
+          content: SizedBox(
+            width: 460,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Passed only to this project\'s isolated container (never host env).',
+                    style: Theme.of(ctx).textTheme.bodySmall,
+                  ),
+                  const SizedBox(height: ClairSpacing.md),
+                  for (var i = 0; i < entries.length; i++)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: ClairSpacing.sm),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: entries[i].$1,
+                              decoration: const InputDecoration(
+                                labelText: 'KEY',
+                                isDense: true,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: ClairSpacing.sm),
+                          Expanded(
+                            child: TextField(
+                              controller: entries[i].$2,
+                              decoration: const InputDecoration(
+                                labelText: 'VALUE',
+                                isDense: true,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            onPressed: () => setDlgState(() => entries.removeAt(i)),
+                            icon: const Icon(Icons.close, size: 16),
+                          ),
+                        ],
+                      ),
+                    ),
+                  TextButton.icon(
+                    onPressed: () => setDlgState(() => entries.add((
+                          TextEditingController(),
+                          TextEditingController(),
+                        ))),
+                    icon: const Icon(Icons.add, size: 16),
+                    label: const Text('Add variable'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final map = <String, String>{};
+                for (final (k, v) in entries) {
+                  final key = k.text.trim();
+                  if (key.isNotEmpty) map[key] = v.text;
+                }
+                Navigator.of(ctx).pop(map);
+              },
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (saved != null) {
+      await svc.updateEnvVars(widget.projectId, saved);
+      ref.invalidate(projectsProvider);
+      ref.invalidate(isolationStatusProvider(widget.projectId));
+    }
+  }
+
+  Future<void> _applySuggestionAndRetry(String name, String value) async {
+    final svc = ref.read(projectsServiceProvider);
+    final projJson = await svc.getProjectJson(widget.projectId);
+    final current = (projJson['env_vars'] as Map?)?.map(
+          (k, v) => MapEntry(k.toString(), v.toString()),
+        ) ??
+        <String, String>{};
+    current[name] = value;
+    await svc.updateEnvVars(widget.projectId, current);
+    await _startIsolation();
   }
 
   Future<void> _startIsolation() async {
@@ -154,12 +277,19 @@ class _IsolationControlsState extends ConsumerState<IsolationControls> {
                 Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (!_busy && state.canIsolate && widget.isolationReady)
+                    if (!_busy && state.canIsolate && widget.isolationReady) ...[
+                      OutlinedButton.icon(
+                        onPressed: () => _openEnvDialog(status.suggestedEnvVars),
+                        icon: const Icon(Icons.tune, size: 15),
+                        label: const Text('Environment'),
+                      ),
+                      const SizedBox(width: ClairSpacing.sm),
                       FilledButton.icon(
                         onPressed: _startIsolation,
                         icon: const Icon(Icons.play_arrow, size: 15),
                         label: const Text('Isolate'),
                       ),
+                    ],
                     if (!_busy && state.canStop) ...[
                       OutlinedButton.icon(
                         onPressed: () => _runAction(() => service.stop(widget.projectId)),
@@ -189,8 +319,64 @@ class _IsolationControlsState extends ConsumerState<IsolationControls> {
               projectId: widget.projectId,
               enabled: !_busy && state.canStop,
             ),
+            if (status.isolationFixHint != null || status.isolationFailureClass != null) ...[
+              const SizedBox(height: ClairSpacing.sm),
+              Container(
+                padding: ClairInsets.allSm,
+                decoration: BoxDecoration(
+                  color: tokens.warning.withValues(alpha: 0.08),
+                  borderRadius: BorderRadius.circular(ClairRadius.sm),
+                  border: Border.all(color: tokens.warning.withValues(alpha: 0.3)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (status.isolationFailureClass != null)
+                      Text(
+                        'Failure type: ${status.isolationFailureClass}',
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                              color: tokens.warning,
+                              fontWeight: FontWeight.w600,
+                            ),
+                      ),
+                    if (status.isolationFixHint != null)
+                      Text(
+                        status.isolationFixHint!,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                  ],
+                ),
+              ),
+            ],
+            if (status.suggestedEnvVars.isNotEmpty && state == IsolationState.importFailed) ...[
+              const SizedBox(height: ClairSpacing.sm),
+              Wrap(
+                spacing: ClairSpacing.sm,
+                runSpacing: ClairSpacing.xs,
+                children: [
+                  for (final s in status.suggestedEnvVars)
+                    if ((s['suggested_value'] ?? '').toString().isNotEmpty)
+                      FilledButton.tonalIcon(
+                        onPressed: _busy
+                            ? null
+                            : () => _applySuggestionAndRetry(
+                                  s['name'].toString(),
+                                  s['suggested_value'].toString(),
+                                ),
+                        icon: const Icon(Icons.add_circle_outline, size: 14),
+                        label: Text('Add ${s['name']}=${s['suggested_value']} & retry'),
+                      )
+                    else
+                      OutlinedButton.icon(
+                        onPressed: _busy ? null : () => _openEnvDialog(status.suggestedEnvVars),
+                        icon: const Icon(Icons.add, size: 14),
+                        label: Text('Set ${s['name']}'),
+                      ),
+                ],
+              ),
+            ],
             if (status.isolationError != null && _error == null) ...[
-              const SizedBox(height: 6),
+              const SizedBox(height: ClairSpacing.sm),
               _ErrorBox(message: status.isolationError!),
             ],
             if (_error != null) ...[

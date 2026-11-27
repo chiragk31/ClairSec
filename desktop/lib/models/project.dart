@@ -17,6 +17,8 @@ class ProjectRecord {
   final List<Map<String, dynamic>> monorepoCandidates;
   final int fileCount;
   final int repoSizeBytes;
+  final Map<String, String> envVars;
+  final List<Map<String, dynamic>> suggestedEnvVars;
   final DateTime createdAt;
   final DateTime updatedAt;
 
@@ -37,6 +39,8 @@ class ProjectRecord {
     this.monorepoCandidates = const [],
     this.fileCount = 0,
     this.repoSizeBytes = 0,
+    this.envVars = const {},
+    this.suggestedEnvVars = const [],
     required this.createdAt,
     required this.updatedAt,
   });
@@ -63,6 +67,13 @@ class ProjectRecord {
           .toList(),
       fileCount: json['file_count'] as int? ?? 0,
       repoSizeBytes: json['repo_size_bytes'] as int? ?? 0,
+      envVars: (json['env_vars'] as Map?)
+              ?.map((k, v) => MapEntry(k.toString(), v.toString())) ??
+          const {},
+      suggestedEnvVars: (json['suggested_env_vars'] as List<dynamic>? ?? const [])
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList(),
       createdAt: DateTime.parse(json['created_at'] as String),
       updatedAt: DateTime.parse(json['updated_at'] as String),
     );

@@ -967,6 +967,7 @@ class DockerManager:
         self,
         target: str | int,
         startup_timeout: int | None = None,
+        container_id: str | None = None,
     ) -> bool:
         """
         Poll the health endpoint through the scanner proxy until healthy or timeout.
@@ -1020,6 +1021,7 @@ class DockerManager:
             "last_status_code": None,
             "last_error": None,
             "attempts": 0,
+            "container_exited": False,
         }
 
         logger.info(
@@ -1031,6 +1033,17 @@ class DockerManager:
 
         with httpx.Client(timeout=2.0) as client:
             while time.monotonic() < deadline:
+                if container_id:
+                    try:
+                        c = self._client.containers.get(container_id)
+                        c.reload()
+                        if c.status in ("exited", "dead"):
+                            self._last_health_diagnostics["container_exited"] = True
+                            self._last_health_diagnostics["last_error"] = f"container {c.status}"
+                            logger.warning("Target container %s exited early during startup", container_id[:12])
+                            return False
+                    except Exception:
+                        pass
                 for path in ("/health", "/"):
                     try:
                         self._last_health_diagnostics["attempts"] += 1

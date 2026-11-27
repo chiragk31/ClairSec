@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from app.core.validators import validate_project_id
 from app.database.client import get_database
 from app.database.models import ProjectRecord
+from app.services.env_detector import mask_env_vars, validate_env_vars
 from app.services.git_import_service import GitImportService, build_project_file_tree
 from app.services.project_service import ProjectService
 
@@ -47,6 +48,10 @@ class GitImportResponse(BaseModel):
     project_id: str
 
 
+class UpdateProjectEnvRequest(BaseModel):
+    env_vars: dict[str, str] = {}
+
+
 class ProjectResponse(BaseModel):
     """API-facing representation of a project record."""
     id: str
@@ -66,6 +71,10 @@ class ProjectResponse(BaseModel):
     monorepo_candidates: list[dict] = []
     file_count: int = 0
     repo_size_bytes: int = 0
+    env_vars: dict[str, str] = {}
+    suggested_env_vars: list[dict] = []
+    isolation_failure_class: str | None = None
+    isolation_fix_hint: str | None = None
     created_at: str
     updated_at: str
 
@@ -89,6 +98,10 @@ class ProjectResponse(BaseModel):
             monorepo_candidates=record.monorepo_candidates,
             file_count=record.file_count,
             repo_size_bytes=record.repo_size_bytes,
+            env_vars=mask_env_vars(getattr(record, "env_vars", None)),
+            suggested_env_vars=getattr(record, "suggested_env_vars", None) or [],
+            isolation_failure_class=getattr(record, "isolation_failure_class", None),
+            isolation_fix_hint=getattr(record, "isolation_fix_hint", None),
             created_at=record.created_at.isoformat(),
             updated_at=record.updated_at.isoformat(),
         )
@@ -201,6 +214,44 @@ async def import_git_project(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
         ) from exc
+
+
+@router.put(
+    "/projects/{project_id}/env",
+    response_model=ProjectResponse,
+    summary="Update per-project environment variables (masked for secrets)",
+)
+async def update_project_env(
+    project_id: str,
+    body: UpdateProjectEnvRequest,
+    service: ProjectService = Depends(get_service),
+) -> ProjectResponse:
+    validate_project_id(project_id)
+    record = await service.get_project(project_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Project '{project_id}' not found.",
+        )
+    try:
+        cleaned = validate_env_vars(body.env_vars)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    existing = getattr(record, "env_vars", None) or {}
+    merged: dict[str, str] = {}
+    for k, v in cleaned.items():
+        if v == "••••••••" and k in existing:
+            merged[k] = existing[k]
+        else:
+            merged[k] = v
+    record.env_vars = merged
+    record.updated_at = record.updated_at.__class__.now(record.updated_at.tzinfo)
+    updated = await service._repo.update(record)
+    return ProjectResponse.from_record(updated)
 
 
 @router.get(

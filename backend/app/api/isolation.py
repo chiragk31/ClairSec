@@ -31,6 +31,9 @@ class IsolationStatusResponse(BaseModel):
     container_id: str | None
     container_name: str | None
     isolation_error: str | None
+    isolation_failure_class: str | None = None
+    isolation_fix_hint: str | None = None
+    suggested_env_vars: list[dict] = []
 
     @classmethod
     def from_record(cls, record: ProjectRecord) -> "IsolationStatusResponse":
@@ -42,6 +45,9 @@ class IsolationStatusResponse(BaseModel):
             container_id=record.container_id,
             container_name=record.container_name,
             isolation_error=record.isolation_error,
+            isolation_failure_class=getattr(record, "isolation_failure_class", None),
+            isolation_fix_hint=getattr(record, "isolation_fix_hint", None),
+            suggested_env_vars=getattr(record, "suggested_env_vars", None) or [],
         )
 
 

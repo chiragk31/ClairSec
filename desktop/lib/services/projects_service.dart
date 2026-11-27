@@ -57,6 +57,16 @@ class ProjectsService {
     return Map<String, dynamic>.from(response.data);
   }
 
+  Future<ProjectRecord> updateEnvVars(
+    String projectId,
+    Map<String, String> envVars,
+  ) async {
+    final response = await apiClient.put('/api/projects/$projectId/env', data: {
+      'env_vars': envVars,
+    });
+    return ProjectRecord.fromJson(response.data);
+  }
+
   Future<Map<String, dynamic>> startPipeline({
     String? projectId,
     Map<String, dynamic>? gitImport,

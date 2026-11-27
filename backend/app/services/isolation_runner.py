@@ -19,6 +19,11 @@ from app.isolation.docker_manager import DockerManager
 from app.isolation.errors import IsolationError
 from app.isolation.sqlite_adapter import adapt_workspace_for_sqlite
 from app.isolation.workspace import WorkspaceManager
+from app.services.env_detector import (
+    classify_isolation_failure,
+    detect_env_vars_from_logs,
+    redact_project_env_values,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -129,12 +134,14 @@ async def execute_isolation_steps(
 
         # ── Step 3: Start container ───────────────────────────────────
         await _transition("docker_container")
+        container_env = dict(getattr(record, "env_vars", None) or {})
+        container_env.update(sqlite_result.env_vars or {})
         container_id, container_name = await anyio.to_thread.run_sync(
             docker_manager.start_container,
             project_id,
             image_tag,
             None,
-            sqlite_result.env_vars,
+            container_env,
         )
         record.container_id = container_id
         record.container_name = container_name
@@ -160,7 +167,10 @@ async def execute_isolation_steps(
         # ── Step 5: Health check via proxy ────────────────────────────
         await _transition("health_check")
         healthy = await anyio.to_thread.run_sync(
-            docker_manager.wait_for_healthy, proxy_port
+            docker_manager.wait_for_healthy,
+            proxy_port,
+            None,
+            container_id,
         )
         if not healthy:
             diag = docker_manager.get_last_health_diagnostics()
@@ -251,11 +261,28 @@ async def execute_isolation_steps(
 
         full_error_msg = error_msg
         if target_logs and target_logs.strip() and not target_logs.startswith("Container "):
-            tail = "\n".join(target_logs.strip().splitlines()[-15:])
+            tail = "\n".join(target_logs.strip().splitlines()[-30:])
             full_error_msg = f"{error_msg}\n\nTarget container logs:\n{tail}"
         elif proxy_logs and "bad gateway" in error_msg.lower():
-            tail = "\n".join(proxy_logs.strip().splitlines()[-10:])
+            tail = "\n".join(proxy_logs.strip().splitlines()[-30:])
             full_error_msg = f"{error_msg}\n\nProxy container logs:\n{tail}"
+
+        proj_env = getattr(record, "env_vars", None) or {}
+        full_error_msg = redact_project_env_values(full_error_msg, proj_env)
+        diag = docker_manager.get_last_health_diagnostics() if hasattr(docker_manager, "get_last_health_diagnostics") else {}
+        failure_class, last_exc_line, fix_hint = classify_isolation_failure(
+            error_msg,
+            target_logs,
+            container_exited=bool(diag.get("container_exited")),
+        )
+        detected_suggestions = detect_env_vars_from_logs(target_logs)
+        if detected_suggestions and record is not None:
+            existing_names = {s.get("name") for s in (getattr(record, "suggested_env_vars", None) or [])}
+            merged = list(getattr(record, "suggested_env_vars", None) or [])
+            for item in detected_suggestions:
+                if item["name"] not in existing_names:
+                    merged.append(item)
+            record.suggested_env_vars = merged
 
         # Best-effort cleanup off the event loop
         set_log_context(stage="cleanup")
@@ -287,6 +314,8 @@ async def execute_isolation_steps(
         if record:
             record.isolation_status = IsolationStatus.IMPORT_FAILED
             record.isolation_error = full_error_msg[:2000]
+            record.isolation_failure_class = failure_class
+            record.isolation_fix_hint = f"{fix_hint} (Last error: {last_exc_line})" if last_exc_line else fix_hint
             record.container_id = None
             record.container_name = None
             record.proxy_container_id = None

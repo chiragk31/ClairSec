@@ -182,12 +182,14 @@ class VerifierAgent:
                 dependency_file,
                 tag,
             )
+            patched_env = dict(getattr(project, "env_vars", None) or {})
+            patched_env.update(sqlite_result.env_vars or {})
             target_id, proxy_id, proxy_port = await anyio.to_thread.run_sync(
                 docker_mgr.start_patched_target,
                 project_id,
                 patch_id,
                 tag,
-                sqlite_result.env_vars,
+                patched_env,
             )
 
             # Wait for health through proxy (A3)

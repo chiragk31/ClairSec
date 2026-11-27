@@ -71,6 +71,9 @@ class IsolationStatus {
   final String? containerId;
   final String? containerName;
   final String? isolationError;
+  final String? isolationFailureClass;
+  final String? isolationFixHint;
+  final List<Map<String, dynamic>> suggestedEnvVars;
 
   const IsolationStatus({
     required this.projectId,
@@ -80,6 +83,9 @@ class IsolationStatus {
     this.containerId,
     this.containerName,
     this.isolationError,
+    this.isolationFailureClass,
+    this.isolationFixHint,
+    this.suggestedEnvVars = const [],
   });
 
   factory IsolationStatus.fromJson(Map<String, dynamic> json) {
@@ -91,6 +97,12 @@ class IsolationStatus {
       containerId: json['container_id'] as String?,
       containerName: json['container_name'] as String?,
       isolationError: json['isolation_error'] as String?,
+      isolationFailureClass: json['isolation_failure_class'] as String?,
+      isolationFixHint: json['isolation_fix_hint'] as String?,
+      suggestedEnvVars: (json['suggested_env_vars'] as List<dynamic>? ?? const [])
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList(),
     );
   }
 }

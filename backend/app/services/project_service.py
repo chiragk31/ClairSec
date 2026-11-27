@@ -65,6 +65,7 @@ class ProjectService:
             # Static, read-only scan for committed credentials (values masked).
             from pathlib import Path as _P
 
+            from app.services.env_detector import detect_env_vars_from_source
             from app.services.secret_scanner import scan_tree
 
             record.exposed_secrets = await anyio.to_thread.run_sync(scan_tree, _P(source_path))
@@ -72,6 +73,9 @@ class ProjectService:
                 record.import_notes.insert(
                     0, f"{len(record.exposed_secrets)} exposed secret(s) committed in this project "
                        "(values masked; rotate them).")
+            record.suggested_env_vars = await anyio.to_thread.run_sync(
+                detect_env_vars_from_source, _P(source_path)
+            )
 
         created_record = await self._repo.create(record)
         set_log_context(project_id=created_record.id)
