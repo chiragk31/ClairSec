@@ -117,10 +117,21 @@ def compute_posture(
         elif status in ("inconclusive", "candidate", "suspicion"):
             inconclusive_findings.append(f)
 
-    # Compute categories tested
+    # Compute categories tested (count only executed tests, or legacy test dicts without status)
     tested_cats: set[str] = set()
+    executed_tests_count = 0
+    errored_tests_count = 0
+    skipped_tests_count = 0
     if test_cases:
         for tc in test_cases:
+            tc_status = str(tc.get("status") or "executed").lower()
+            if tc_status == "failed_error":
+                errored_tests_count += 1
+                continue
+            if tc_status.startswith("skipped"):
+                skipped_tests_count += 1
+                continue
+            executed_tests_count += 1
             cat = tc.get("category")
             if cat:
                 tested_cats.add(str(cat).upper())
@@ -132,7 +143,7 @@ def compute_posture(
     categories_tested_count = len(tested_cats) if tested_cats else min(len(findings), categories_applicable)
     categories_app = max(1, categories_applicable)
     coverage = round(min(1.0, categories_tested_count / categories_app), 2)
-    tests_count = len(test_cases) if test_cases is not None else len(findings)
+    tests_count = executed_tests_count if test_cases is not None else len(findings)
 
     # Inconclusive penalty
     inconclusive_penalty = min(MAX_INCONCLUSIVE_PENALTY, len(inconclusive_findings) * INCONCLUSIVE_UNIT_PENALTY)
@@ -185,12 +196,21 @@ def compute_posture(
     grade_before = _grade_from_score(score_before)
     grade_after = _grade_from_score(score_after)
 
-    limited_coverage = coverage < 0.50
+    all_or_most_errored = bool(
+        test_cases is not None
+        and len(test_cases) > 0
+        and (executed_tests_count == 0 or errored_tests_count > executed_tests_count)
+    )
+    limited_coverage = coverage < 0.50 or all_or_most_errored
+    if all_or_most_errored and not confirmed_findings:
+        grade_before = "—"
+        grade_after = "—"
 
     basis = (
-        f"Based on {tests_count} tests across {categories_tested_count} of "
-        f"{categories_app} categories. A high score means we did not find these problems — "
-        f"not that none exist."
+        f"Based on {tests_count} executed tests across {categories_tested_count} of "
+        f"{categories_app} categories"
+        + (f" ({errored_tests_count} errored, {skipped_tests_count} skipped)" if (errored_tests_count or skipped_tests_count) else "")
+        + ". A high score means we did not find these problems — not that none exist."
     )
 
     return {
@@ -213,6 +233,8 @@ def compute_posture(
             "categories_tested": categories_tested_count,
             "categories_applicable": categories_app,
             "tests_count": tests_count,
+            "errored_tests_count": errored_tests_count,
+            "skipped_tests_count": skipped_tests_count,
         },
         "what_moved": what_moved,
     }

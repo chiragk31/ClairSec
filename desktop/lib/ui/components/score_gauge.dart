@@ -111,7 +111,7 @@ class _ScoreGaugeState extends State<ScoreGauge> with SingleTickerProviderStateM
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
-                        grade,
+                        isLimitedCoverage ? '—' : grade,
                         style: TextStyle(
                           fontSize: widget.size * 0.28,
                           fontWeight: FontWeight.w700,
@@ -121,7 +121,7 @@ class _ScoreGaugeState extends State<ScoreGauge> with SingleTickerProviderStateM
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        '${current.round()}/100',
+                        isLimitedCoverage ? '—' : '${current.round()}/100',
                         style: TextStyle(
                           fontSize: widget.size * 0.13,
                           fontWeight: FontWeight.w600,

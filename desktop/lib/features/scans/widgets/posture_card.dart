@@ -66,11 +66,15 @@ class PostureCard extends StatelessWidget {
                       ),
                       const SizedBox(height: ClairSpacing.sm),
                       Text(
-                        'Before fixes: ${p.before} (${p.gradeBefore})   →   '
-                        'After verified fixes: ${p.after} (${p.gradeAfter})',
+                        p.limitedCoverage && p.moves.isEmpty
+                            ? 'Limited coverage — score withheld until enough categories run'
+                            : 'Before fixes: ${p.before} (${p.gradeBefore})   →   '
+                                'After verified fixes: ${p.after} (${p.gradeAfter})',
                         style: TextStyle(
                           fontWeight: FontWeight.w600,
-                          color: p.improved ? tokens.success : tokens.textPrimary,
+                          color: p.limitedCoverage && p.moves.isEmpty
+                              ? tokens.textSecondary
+                              : (p.improved ? tokens.success : tokens.textPrimary),
                         ),
                       ),
                       if (p.before == p.after) ...[
