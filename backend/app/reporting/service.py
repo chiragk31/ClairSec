@@ -105,7 +105,7 @@ async def get_report(db: AsyncIOMotorDatabase, report_id: str) -> dict[str, Any]
 async def list_reports(db: AsyncIOMotorDatabase, scan_id: str | None = None) -> list[dict[str, Any]]:
     query = {"scan_id": scan_id} if scan_id else {}
     out = []
-    async for doc in db[REPORTS].find(query).sort("created_at", -1):
+    async for doc in db[REPORTS].find(query).sort([("created_at", -1), ("id", -1)]):
         doc.pop("_id", None)
         out.append(doc)
     return out

@@ -18,7 +18,12 @@ class ProjectsNotifier extends AsyncNotifier<List<ProjectRecord>> {
 
   Future<List<ProjectRecord>> _fetchProjects() async {
     final service = ref.read(projectsServiceProvider);
-    return await service.listProjects();
+    final projects = List<ProjectRecord>.from(await service.listProjects());
+    projects.sort((a, b) {
+      final cmp = b.createdAt.compareTo(a.createdAt);
+      return cmp != 0 ? cmp : b.id.compareTo(a.id);
+    });
+    return projects;
   }
 
   Future<void> refresh() async {

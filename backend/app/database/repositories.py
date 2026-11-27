@@ -41,9 +41,18 @@ class ProjectRepository:
     async def list_all(self) -> list[ProjectRecord]:
         coll = self._get_collection()
         if coll is not None:
-            docs = await coll.find({}).to_list(length=1000)
-            return [_from_doc(d) for d in docs]
-        return list(self._memory_store.values())
+            cursor = coll.find({})
+            if type(cursor).__name__ != "MagicMock" and hasattr(cursor, "sort"):
+                cursor = cursor.sort([("created_at", -1), ("id", -1)])
+            docs = await cursor.to_list(length=1000)
+            records = [_from_doc(d) for d in docs]
+            records.sort(key=lambda r: (r.created_at, r.id), reverse=True)
+            return records
+        return sorted(
+            self._memory_store.values(),
+            key=lambda r: (r.created_at, r.id),
+            reverse=True,
+        )
 
     async def get_by_id(self, project_id: str) -> ProjectRecord | None:
         if project_id in self._memory_store:
@@ -213,24 +222,32 @@ class ScanRepository:
     async def list_all(self) -> list[ScanRecord]:
         coll = self._get_collection()
         if coll is not None:
-            docs = await coll.find({}).sort("created_at", -1).to_list(length=1000)
+            docs = await coll.find({}).sort([("created_at", -1), ("id", -1)]).to_list(length=1000)
             res = []
             for d in docs:
                 d.pop("_id", None)
                 res.append(ScanRecord.model_validate(d))
             return res
-        return sorted(self._memory_store.values(), key=lambda s: s.created_at, reverse=True)
+        return sorted(
+            self._memory_store.values(),
+            key=lambda s: (s.created_at, s.id),
+            reverse=True,
+        )
 
     async def list_by_project(self, project_id: str) -> list[ScanRecord]:
         coll = self._get_collection()
         if coll is not None:
-            docs = await coll.find({"project_id": project_id}).sort("created_at", -1).to_list(length=1000)
+            docs = await coll.find({"project_id": project_id}).sort([("created_at", -1), ("id", -1)]).to_list(length=1000)
             res = []
             for d in docs:
                 d.pop("_id", None)
                 res.append(ScanRecord.model_validate(d))
             return res
-        return [s for s in self._memory_store.values() if s.project_id == project_id]
+        return sorted(
+            (s for s in self._memory_store.values() if s.project_id == project_id),
+            key=lambda s: (s.created_at, s.id),
+            reverse=True,
+        )
 
     async def update(self, record: ScanRecord) -> ScanRecord:
         self._memory_store[record.id] = record

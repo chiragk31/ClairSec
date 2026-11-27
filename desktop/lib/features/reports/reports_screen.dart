@@ -12,7 +12,12 @@ final reportsServiceProvider = Provider((ref) => ReportsService());
 
 /// Every report generated so far, newest first (`GET /api/reports`).
 final reportsProvider = FutureProvider<List<ReportRecord>>((ref) async {
-  return ref.read(reportsServiceProvider).listAll();
+  final reports = List<ReportRecord>.from(await ref.read(reportsServiceProvider).listAll());
+  reports.sort((a, b) {
+    final cmp = b.createdAt.compareTo(a.createdAt);
+    return cmp != 0 ? cmp : b.id.compareTo(a.id);
+  });
+  return reports;
 });
 
 /// Reports (FEATURES.md F12, F13): generate an executive + technical report for a

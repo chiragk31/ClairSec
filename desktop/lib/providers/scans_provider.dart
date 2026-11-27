@@ -7,8 +7,11 @@ final scansServiceProvider = Provider((ref) => ScansService());
 /// All scans, newest first. Backed by `GET /api/scans`.
 final scansProvider = FutureProvider<List<ScanSummary>>((ref) async {
   final service = ref.read(scansServiceProvider);
-  final scans = await service.listScans();
-  scans.sort((a, b) => b.startedAt.compareTo(a.startedAt));
+  final scans = List<ScanSummary>.from(await service.listScans());
+  scans.sort((a, b) {
+    final cmp = b.createdAt.compareTo(a.createdAt);
+    return cmp != 0 ? cmp : b.id.compareTo(a.id);
+  });
   return scans;
 });
 

@@ -22,7 +22,9 @@ class ScanSummary {
   final String id;
   final String projectName;
   final ScanState state;
+  final DateTime createdAt;
   final DateTime startedAt;
+  final DateTime? endedAt;
   final int findingsConfirmed;
 
   final String projectId;
@@ -48,6 +50,8 @@ class ScanSummary {
     required this.projectName,
     required this.state,
     required this.startedAt,
+    DateTime? createdAt,
+    this.endedAt,
     this.findingsConfirmed = 0,
     this.projectId = '',
     this.stage = '',
@@ -62,7 +66,7 @@ class ScanSummary {
     this.stageDurations = const {},
     this.mode = 'live',
     this.posture,
-  });
+  }) : createdAt = createdAt ?? startedAt;
 
   factory ScanSummary.fromJson(Map<String, dynamic> json) {
     final counters = json['counters'] is Map ? (json['counters'] as Map) : null;
@@ -115,12 +119,20 @@ class ScanSummary {
       stageDurations: durations,
       mode: (json['mode'] as String?) ?? 'live',
       posture: Posture.tryParse(json['posture']),
+      createdAt: DateTime.tryParse((json['createdAt'] ??
+                  json['created_at'] ??
+                  json['startedAt'] ??
+                  json['started_at'] ??
+                  '') as String) ??
+          DateTime.now(),
       startedAt: DateTime.tryParse((json['startedAt'] ??
                   json['started_at'] ??
                   json['createdAt'] ??
                   json['created_at'] ??
                   '') as String) ??
           DateTime.now(),
+      endedAt: DateTime.tryParse(
+          (json['endedAt'] ?? json['ended_at'] ?? '') as String),
     );
   }
 
