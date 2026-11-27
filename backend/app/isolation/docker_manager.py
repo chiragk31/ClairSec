@@ -25,6 +25,7 @@ SECURITY requirements enforced here (THREAT_MODEL C3.1–C3.5):
 from __future__ import annotations
 
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ from requests.exceptions import ConnectionError as ReqConnectionError
 from requests.exceptions import ReadTimeout
 
 from app.core.config import settings
+from app.isolation.build_paths import unsafe_build_path_reason
 from app.isolation.errors import IsolationError
 
 logger = logging.getLogger(__name__)
@@ -394,6 +396,13 @@ class DockerManager:
         dep_posix = (
             dependency_file.replace("\\", "/").strip("/") if dependency_file else None
         )
+        # These repo-controlled paths end up in the Dockerfile and in an `sh -c` CMD.
+        for label, value in (("entry point", entry_posix), ("dependency file", dep_posix)):
+            reason = unsafe_build_path_reason(value) if value else None
+            if reason:
+                raise IsolationError(
+                    f"Unsafe {label} path {value!r} is not allowed in the sandbox build: {reason}"
+                )
         port = str(settings.docker_target_port)
         base_image = settings.docker_base_image
         app_attr = _detect_fastapi_attr(workspace_path / entry_posix)
@@ -449,12 +458,12 @@ class DockerManager:
             except OSError:
                 pass
         sys_deps_directive = ""
-        if any(
-            pkg in dep_blob for pkg in ("psycopg2", "mysqlclient", "uwsgi", "greenlet")
-        ):
+        apt_packages = _system_packages_for(_parse_requirement_names(dep_blob))
+        if apt_packages:
             sys_deps_directive = (
                 "\nRUN apt-get update && apt-get install -y --no-install-recommends "
-                "gcc libpq-dev python3-dev && rm -rf /var/lib/apt/lists/*\n"
+                + " ".join(apt_packages)
+                + " && rm -rf /var/lib/apt/lists/*\n"
             )
 
         if dep_posix and dep_posix.endswith(".txt"):
@@ -1434,21 +1443,74 @@ def _detect_fastapi_attr(entry_file: Path) -> str:
     return "app"
 
 
-def _sanitize_requirements_txt(workspace_path: Path, dep_posix: str) -> str | None:
+_MAX_INCLUDE_DEPTH = 8
+_INCLUDE_RE = re.compile(r"^(?:-r|--requirement)(?:\s+|=)(\S+)\s*$")
+
+
+def _requirement_name(line: str) -> str:
+    """Normalised distribution name of a requirement line ('' when it has none)."""
+    low = line.strip().lower()
+    if not low or low.startswith(("#", "-")):
+        return ""
+    m = re.match(r"([a-z0-9][a-z0-9._-]*)", low)
+    return re.sub(r"[-_.]+", "-", m.group(1)) if m else ""
+
+
+def _parse_requirement_names(blob: str) -> set[str]:
+    """Package names declared in a requirements blob (comments, options, extras, pins removed)."""
+    return {n for n in (_requirement_name(ln) for ln in blob.splitlines()) if n}
+
+
+# Distributions that need OS packages to build from source -> apt packages.
+_SYSTEM_PACKAGES: dict[str, tuple[str, ...]] = {
+    "psycopg2": ("gcc", "libpq-dev", "python3-dev"),
+    "mysqlclient": ("gcc", "python3-dev", "default-libmysqlclient-dev", "pkg-config"),
+    "uwsgi": ("gcc", "python3-dev"),
+    "greenlet": ("gcc", "python3-dev"),
+}
+
+
+def _system_packages_for(names: set[str]) -> list[str]:
+    """Exact-name match: psycopg2 needs libpq-dev, psycopg2-binary does not."""
+    pkgs: set[str] = set()
+    for name in names:
+        pkgs.update(_SYSTEM_PACKAGES.get(name, ()))
+    return sorted(pkgs)
+
+
+def _collect_requirement_lines(
+    workspace_root: Path,
+    file_path: Path,
+    seen: set[Path],
+    depth: int = 0,
+) -> tuple[list[str], bool]:
+    """Read a requirements file, inlining `-r` includes resolved relative to THAT file.
+
+    Returns (lines, changed). Includes that escape the workspace, loop, or are too deep
+    are dropped (and reported as a change). Windows-only packages are removed.
     """
-    Strip Windows-only packages and local Windows paths from requirements.txt in the
-    workspace copy, writing requirements.clairsec.txt when changes are needed.
-    """
-    src = workspace_path / dep_posix
-    if not src.is_file():
-        return None
-    lines = src.read_text(encoding="utf-8", errors="replace").splitlines()
+    resolved = file_path.resolve()
+    if resolved in seen or depth > _MAX_INCLUDE_DEPTH:
+        return [], True
+    seen = seen | {resolved}
     kept: list[str] = []
     changed = False
-    for raw in lines:
+    for raw in file_path.read_text(encoding="utf-8", errors="replace").splitlines():
         low = raw.strip().lower()
         if not low or low.startswith("#"):
             kept.append(raw)
+            continue
+        inc = _INCLUDE_RE.match(raw.strip())
+        if inc:
+            target = (file_path.parent / inc.group(1)).resolve()
+            if not target.is_relative_to(workspace_root.resolve()) or not target.is_file():
+                changed = True  # escaping / missing include: drop rather than read outside
+                continue
+            sub, sub_changed = _collect_requirement_lines(workspace_root, target, seen, depth + 1)
+            kept.extend(sub)
+            # Inlining alone is not a change: an untouched manifest keeps its own `-r`
+            # (pip resolves it relative to that file). It matters once we rewrite.
+            changed = changed or sub_changed
             continue
         pkg_name = (
             low.split("==")[0]
@@ -1462,11 +1524,83 @@ def _sanitize_requirements_txt(workspace_path: Path, dep_posix: str) -> str | No
             changed = True
             continue
         kept.append(raw)
+    return kept, changed
+
+
+def _sanitize_requirements_txt(workspace_path: Path, dep_posix: str) -> str | None:
+    """
+    Strip Windows-only packages and local Windows paths from requirements.txt in the
+    workspace copy, writing requirements.clairsec.txt when changes are needed.
+
+    The output lives at the workspace root, so `-r` includes are inlined (resolved
+    relative to the file that contains them) instead of being copied verbatim.
+    """
+    src = workspace_path / dep_posix
+    if not src.is_file():
+        return None
+    kept, changed = _collect_requirement_lines(workspace_path, src, set())
     if not changed:
         return None
     out = workspace_path / INFERRED_REQUIREMENTS
     out.write_text("\n".join(kept) + "\n", encoding="utf-8")
     return INFERRED_REQUIREMENTS
+
+
+_VERSION_TOKEN_RE = re.compile(r"^[A-Za-z0-9.*+!_-]+$")
+_DIST_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _numeric_parts(version: str) -> list[int] | None:
+    parts: list[int] = []
+    for piece in version.split("."):
+        m = re.match(r"\d+", piece)
+        if not m:
+            return None
+        parts.append(int(m.group(0)))
+    return parts or None
+
+
+def _fmt(parts: list[int]) -> str:
+    return ".".join(str(p) for p in parts)
+
+
+def _poetry_constraint_to_pip(spec: str) -> str:
+    """Convert a Poetry version constraint into PEP 440 specifiers ('' = any version).
+
+    ^1.2 -> >=1.2,<2.0 ; ~1.2 -> >=1.2,<1.3 ; ~=, ==, comparison operators pass through;
+    bare versions become == pins; `1.2.*` becomes ==1.2.*. Unconvertible constraints
+    (e.g. `||` unions) are dropped so the build still resolves some version.
+    """
+    spec = (spec or "").strip()
+    if not spec or spec == "*" or "||" in spec:
+        return ""
+    out: list[str] = []
+    for token in (t.strip() for t in spec.split(",")):
+        if not token or token == "*":
+            continue
+        token = token.replace(" ", "")
+        if token.startswith("^") or (token.startswith("~") and not token.startswith("~=")):
+            caret = token.startswith("^")
+            parts = _numeric_parts(token[1:])
+            if parts is None:
+                return ""
+            lower = _fmt(parts)
+            upper_parts = [0] * len(parts)
+            if caret:
+                idx = next((i for i, p in enumerate(parts) if p != 0), len(parts) - 1)
+            else:
+                idx = 0 if len(parts) == 1 else 1
+            upper_parts = parts[:idx] + [parts[idx] + 1] + [0] * (len(parts) - idx - 1)
+            out.extend([f">={lower}", f"<{_fmt(upper_parts)}"])
+        elif token.startswith(("==", "~=", ">=", "<=", "!=", ">", "<")):
+            if not _VERSION_TOKEN_RE.match(token.lstrip("=~<>!")):
+                return ""
+            out.append(token)
+        elif _VERSION_TOKEN_RE.match(token):
+            out.append(f"=={token}")
+        else:
+            return ""
+    return ",".join(out)
 
 
 def _extract_pyproject_requirements(workspace_path: Path, dep_posix: str) -> str | None:
@@ -1490,19 +1624,32 @@ def _extract_pyproject_requirements(workspace_path: Path, dep_posix: str) -> str
     deps: list[str] = []
     proj_deps = (data.get("project") or {}).get("dependencies")
     if isinstance(proj_deps, list):
-        deps.extend(str(d) for d in proj_deps if d)
+        # PEP 508 strings only: refuse pip options / multi-line entries smuggled in.
+        deps.extend(
+            str(d).strip()
+            for d in proj_deps
+            if d and not str(d).strip().startswith("-") and "\n" not in str(d)
+        )
 
     poetry_deps = ((data.get("tool") or {}).get("poetry") or {}).get("dependencies")
     if isinstance(poetry_deps, dict):
         for name, spec in poetry_deps.items():
-            if str(name).lower() == "python":
+            name = str(name)
+            if name.lower() == "python" or not _DIST_NAME_RE.match(name):
                 continue
-            if isinstance(spec, str) and spec.startswith("^"):
-                deps.append(f"{name}>={spec[1:]}")
-            elif isinstance(spec, str) and spec != "*":
-                deps.append(f"{name}{spec}")
-            else:
-                deps.append(str(name))
+            extras = ""
+            constraint = ""
+            if isinstance(spec, str):
+                constraint = _poetry_constraint_to_pip(spec)
+            elif isinstance(spec, dict):
+                if spec.get("optional") or any(k in spec for k in ("git", "path", "url")):
+                    continue
+                constraint = _poetry_constraint_to_pip(str(spec.get("version", "*")))
+                ex = [e for e in (spec.get("extras") or []) if isinstance(e, str) and _DIST_NAME_RE.match(e)]
+                extras = f"[{','.join(ex)}]" if ex else ""
+            elif isinstance(spec, list):
+                continue  # multiple-constraint dependencies are too ambiguous to guess
+            deps.append(f"{name}{extras}{constraint}")
 
     if not deps:
         return None

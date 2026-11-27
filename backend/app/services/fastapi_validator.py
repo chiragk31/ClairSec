@@ -112,6 +112,23 @@ def validate_fastapi_project(project_path: str) -> ValidationResult:
     # --- Detect and parse dependency file ---
     dep_file, dependencies = _parse_dependencies(path, errors, entry_point)
 
+    # Paths from the (untrusted) repo are embedded in the sandbox Dockerfile: refuse
+    # anything outside a conservative character set at import time, with a clear message.
+    from app.isolation.build_paths import unsafe_build_path_reason
+
+    for label, value in (("entry point", entry_point), ("dependency file", dep_file)):
+        reason = unsafe_build_path_reason(value.replace("\\", "/")) if value else None
+        if reason:
+            errors.append(
+                f"Unsafe {label} path {value!r} is not allowed in the sandbox build: {reason}. "
+                "Rename the file/folder using only letters, digits, '_', '.', '/' and '-'."
+            )
+            if label == "entry point":
+                entry_point = None
+            else:
+                dep_file = None
+                dependencies = []
+
     is_valid = entry_point is not None
     # Without a manifest the sandbox build infers dependencies from imports.
     isolation_ready = is_valid
