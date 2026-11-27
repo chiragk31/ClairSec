@@ -20,7 +20,7 @@ from typing import Any
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.agents.verifier import smoke_suite
-from app.llm.factory import build_provider, provider_name_for_scan
+from app.llm.factory import build_fallback_provider, build_provider, provider_name_for_scan
 from app.agents.attacker.attacker import AttackerAgent
 from app.agents.attacker.repository import TestCaseRepository
 from app.agents.builder.builder import BuilderAgent
@@ -267,11 +267,16 @@ class ScanService:
             provider_name = provider_name_for_scan(getattr(project, "origin", "user_project"))
             if getattr(project, "origin", "user_project") == "demo_fixture":
                 scan.mode = "demo"
+                llm = build_provider("mock")
             else:
                 # The mode badge must say which AI actually ran (FEATURES.md F4).
-                scan.mode = {"mock": "live_offline_ai", "replay": "live_offline_ai",
-                             "ollama": "live_local_ai"}.get(provider_name, "live")
-            llm = build_provider(provider_name)
+                scan.mode = {
+                    "mock": "live_offline_ai",
+                    "replay": "live_offline_ai",
+                    "ollama": "live_local_ai",
+                    "deepseek": "live",
+                }.get(provider_name, "live")
+                llm = build_fallback_provider(provider_name, emitter=event_bus.emit)
             scan.llm = {
                 "provider": llm.descriptor.provider,
                 "model_id": llm.descriptor.model_id,
@@ -711,6 +716,17 @@ class ScanService:
                 if rf.get("id") in ver_records_map:
                     rf["verification_outcome"] = ver_records_map[rf["id"]]
             scan.posture = compute_posture(findings=raw_findings, test_cases=raw_tests)
+
+            # Update scan mode & llm descriptor if FallbackProvider fell back to another/offline provider
+            actual_provider = getattr(llm, "last_used_provider", llm.descriptor.provider)
+            if scan.mode != "demo" and actual_provider != (scan.llm or {}).get("provider"):
+                scan.llm = {
+                    "provider": actual_provider,
+                    "model_id": llm.descriptor.model_id,
+                    "prompt_registry_digest": _prompt_digest(),
+                }
+                if getattr(llm, "fell_back_to_offline", False):
+                    scan.mode = "live_offline_ai"
 
             # ── 7. Complete Scan Record ───────────────────────────────
             set_log_context(stage="completed")

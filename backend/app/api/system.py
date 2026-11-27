@@ -183,13 +183,44 @@ async def preflight() -> dict:
         and settings.llm_api_key.strip()
         and settings.llm_api_key != "test-mock-key"
     )
-    llm_report = {
-        "provider": settings.llm_provider,
-        "key_configured": key_configured,
-    }
+    deepseek_key_configured = bool(
+        (settings.deepseek_api_key and settings.deepseek_api_key.strip())
+        or os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    )
 
     # Ollama reachability & model tag
     ollama_report = await _check_ollama(settings.ollama_url)
+
+    llm_report = {
+        "provider": settings.llm_provider,
+        "key_configured": key_configured,
+        "fallback_chain": [p.strip() for p in settings.llm_fallback_chain.split(",") if p.strip()],
+        "deepseek_opt_in": settings.deepseek_opt_in,
+        "providers": {
+            "ollama": {
+                "configured": True,
+                "reachable": bool(ollama_report.get("reachable")),
+                "model_ready": bool(ollama_report.get("model_ready")),
+                "active": settings.llm_provider == "ollama",
+            },
+            "deepseek": {
+                "configured": deepseek_key_configured,
+                "reachable": deepseek_key_configured and settings.deepseek_opt_in,
+                "opted_in": settings.deepseek_opt_in,
+                "active": settings.llm_provider == "deepseek",
+            },
+            "anthropic": {
+                "configured": key_configured,
+                "reachable": key_configured,
+                "active": settings.llm_provider == "anthropic",
+            },
+            "mock": {
+                "configured": True,
+                "reachable": True,
+                "active": settings.llm_provider in ("mock", "replay"),
+            },
+        },
+    }
 
     # Git availability and version
     git_report = await anyio.to_thread.run_sync(_check_git_sync)
@@ -223,4 +254,22 @@ async def preflight() -> dict:
 async def get_mode() -> dict:
     """Return the computed experience mode (F4) via the shared resolution function."""
     return await get_system_mode()
+
+
+@router.put("/system/llm")
+async def update_llm_settings(body: dict) -> dict:
+    """Update runtime LLM provider, fallback chain, and DeepSeek opt-in."""
+    if "llm_provider" in body and isinstance(body["llm_provider"], str):
+        p = body["llm_provider"].strip().lower()
+        if p in ("mock", "replay", "ollama", "deepseek", "anthropic"):
+            settings.llm_provider = p
+    if "deepseek_opt_in" in body:
+        settings.deepseek_opt_in = bool(body["deepseek_opt_in"])
+    if "llm_fallback_chain" in body and isinstance(body["llm_fallback_chain"], str):
+        settings.llm_fallback_chain = body["llm_fallback_chain"]
+    return {
+        "llm_provider": settings.llm_provider,
+        "deepseek_opt_in": settings.deepseek_opt_in,
+        "llm_fallback_chain": settings.llm_fallback_chain,
+    }
 

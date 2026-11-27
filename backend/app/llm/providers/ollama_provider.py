@@ -8,7 +8,9 @@ answer — returns malformed_output=True instead.
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import random
 import time
 from typing import Any
 
@@ -37,14 +39,27 @@ class OllamaProvider:
     def descriptor(self) -> ModelDescriptor:
         return self._descriptor
 
-    async def _chat(self, payload: dict[str, Any], timeout_s: int) -> dict[str, Any]:
-        if self._client is not None:
-            resp = await self._client.post(f"{self._base_url}/api/chat", json=payload, timeout=timeout_s)
-        else:
-            async with httpx.AsyncClient(timeout=timeout_s) as client:
-                resp = await client.post(f"{self._base_url}/api/chat", json=payload)
-        resp.raise_for_status()
-        return resp.json()
+    async def _chat(self, payload: dict[str, Any], timeout_s: int, max_attempts: int = 2) -> dict[str, Any]:
+        timeout = httpx.Timeout(connect=10.0, read=float(timeout_s), write=30.0, pool=10.0)
+        attempts = max(1, max_attempts)
+        for attempt in range(1, attempts + 1):
+            try:
+                if self._client is not None:
+                    resp = await self._client.post(f"{self._base_url}/api/chat", json=payload, timeout=timeout)
+                else:
+                    async with httpx.AsyncClient(timeout=timeout) as client:
+                        resp = await client.post(f"{self._base_url}/api/chat", json=payload)
+                if resp.status_code >= 500 and attempt < attempts:
+                    await asyncio.sleep(random.uniform(0.2, 2.0))
+                    continue
+                resp.raise_for_status()
+                return resp.json()
+            except (httpx.ConnectError, httpx.TimeoutException):
+                if attempt < attempts:
+                    await asyncio.sleep(random.uniform(0.2, 2.0))
+                    continue
+                raise
+        raise RuntimeError("Ollama chat request exhausted retries.")
 
     async def complete(self, *, request: LLMRequest) -> LLMResponse:
         start = time.perf_counter()
@@ -61,10 +76,14 @@ class OllamaProvider:
                 "messages": messages,
                 "stream": False,
                 "format": schema.model_json_schema(),
-                "options": {"temperature": 0, "seed": 7,
-                            "num_predict": request.budget.max_output_tokens},
+                "options": {
+                    "temperature": 0,
+                    "seed": 7,
+                    "num_ctx": min(32768, request.budget.max_input_tokens),
+                    "num_predict": request.budget.max_output_tokens,
+                },
             }
-            data = await self._chat(payload, request.budget.timeout_s)
+            data = await self._chat(payload, request.budget.timeout_s, request.budget.max_attempts)
             raw = (data.get("message") or {}).get("content", "") or ""
             usage.input_tokens += int(data.get("prompt_eval_count") or 0)
             usage.output_tokens += int(data.get("eval_count") or 0)

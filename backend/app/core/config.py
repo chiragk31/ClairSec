@@ -25,12 +25,19 @@ class Settings(BaseSettings):
 
     # LLM Provider configuration per LLM.md §1
     # Default is "mock" so that the platform boots and tests without network or credentials.
-    llm_provider: str = "mock"  # "mock" | "anthropic" | "ollama"
+    llm_provider: str = "mock"  # "mock" | "anthropic" | "ollama" | "deepseek"
     llm_model_id: str = "claude-opus-5"  # Exact pinned model identifier per LLM.md §1
     llm_cache_mode: str = "read_write"  # "off" | "read_write" | "replay"
 
     # LLM API key — required only when llm_provider != "mock".
     llm_api_key: str = ""
+
+    # DeepSeek external fallback/provider (Issue 9; requires explicit opt-in)
+    deepseek_api_key: str = ""
+    deepseek_model: str = "deepseek-chat"
+    deepseek_base_url: str = "https://api.deepseek.com"
+    deepseek_opt_in: bool = False
+    llm_fallback_chain: str = "ollama,deepseek,mock"
 
     # Ollama URL and model for local AI execution per FEATURES.md F4
     # Database fallback: when MongoDB is unreachable at startup, run on an in-memory
@@ -147,7 +154,11 @@ class Settings(BaseSettings):
             missing.append("MONGODB_URL")
         if not self.workspace_root or not self.workspace_root.strip():
             missing.append("WORKSPACE_ROOT")
-        if self.llm_provider not in ("mock", "replay", "ollama"):
+        if self.llm_provider == "deepseek":
+            import os
+            if not (self.deepseek_api_key.strip() or os.environ.get("DEEPSEEK_API_KEY", "").strip()):
+                missing.append("DEEPSEEK_API_KEY")
+        elif self.llm_provider not in ("mock", "replay", "ollama"):
             if not self.llm_api_key or not self.llm_api_key.strip():
                 missing.append("LLM_API_KEY")
         if missing:
