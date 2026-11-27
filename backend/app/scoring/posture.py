@@ -5,6 +5,7 @@ Platform code only, unit-tested, versioned posture_v1.
 Never uses the word "Secure" as a verdict.
 A high score means tested problems were not confirmed — not that none exist.
 """
+
 from __future__ import annotations
 
 from typing import Any
@@ -61,7 +62,9 @@ def _resolve_severity(finding: dict[str, Any]) -> str:
     as well as flattened API shapes (``severity`` / ``cvss_score``).
     """
     cvss = finding.get("cvss") if isinstance(finding.get("cvss"), dict) else {}
-    sev = finding.get("severity") or finding.get("cvss_severity") or cvss.get("severity")
+    sev = (
+        finding.get("severity") or finding.get("cvss_severity") or cvss.get("severity")
+    )
     if hasattr(sev, "value"):
         sev = sev.value
     if isinstance(sev, str):
@@ -140,13 +143,17 @@ def compute_posture(
         if cat:
             tested_cats.add(str(cat).upper())
 
-    categories_tested_count = len(tested_cats) if tested_cats else min(len(findings), categories_applicable)
+    categories_tested_count = (
+        len(tested_cats) if tested_cats else min(len(findings), categories_applicable)
+    )
     categories_app = max(1, categories_applicable)
     coverage = round(min(1.0, categories_tested_count / categories_app), 2)
     tests_count = executed_tests_count if test_cases is not None else len(findings)
 
     # Inconclusive penalty
-    inconclusive_penalty = min(MAX_INCONCLUSIVE_PENALTY, len(inconclusive_findings) * INCONCLUSIVE_UNIT_PENALTY)
+    inconclusive_penalty = min(
+        MAX_INCONCLUSIVE_PENALTY, len(inconclusive_findings) * INCONCLUSIVE_UNIT_PENALTY
+    )
 
     # Confirmed penalties before
     confirmed_penalty_before = 0
@@ -166,7 +173,9 @@ def compute_posture(
         band = _resolve_severity(cf)
         pen = UNSCORED_PENALTY if band == UNSCORED_BAND else CVSS_BAND_PENALTIES[band]
         confirmed_penalty_before += pen
-        confirmed_counts_by_severity[band] = confirmed_counts_by_severity.get(band, 0) + 1
+        confirmed_counts_by_severity[band] = (
+            confirmed_counts_by_severity.get(band, 0) + 1
+        )
 
         raw_outcome = (
             cf.get("verification_outcome")
@@ -179,15 +188,19 @@ def compute_posture(
         if not is_fixed:
             confirmed_penalty_after += pen
 
-        what_moved.append({
-            "finding_id": cf.get("id"),
-            "title": cf.get("title") or cf.get("category") or "Vulnerability finding",
-            "category": cf.get("category"),
-            "severity": band,
-            "penalty": pen,
-            "verification_outcome": v_outcome or "unverified",
-            "is_fixed": is_fixed,
-        })
+        what_moved.append(
+            {
+                "finding_id": cf.get("id"),
+                "title": cf.get("title")
+                or cf.get("category")
+                or "Vulnerability finding",
+                "category": cf.get("category"),
+                "severity": band,
+                "penalty": pen,
+                "verification_outcome": v_outcome or "unverified",
+                "is_fixed": is_fixed,
+            }
+        )
 
     # Scores (clamped to 0..100)
     score_before = max(0, 100 - (confirmed_penalty_before + inconclusive_penalty))
@@ -209,7 +222,11 @@ def compute_posture(
     basis = (
         f"Based on {tests_count} executed tests across {categories_tested_count} of "
         f"{categories_app} categories"
-        + (f" ({errored_tests_count} errored, {skipped_tests_count} skipped)" if (errored_tests_count or skipped_tests_count) else "")
+        + (
+            f" ({errored_tests_count} errored, {skipped_tests_count} skipped)"
+            if (errored_tests_count or skipped_tests_count)
+            else ""
+        )
         + ". A high score means we did not find these problems — not that none exist."
     )
 

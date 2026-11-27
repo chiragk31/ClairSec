@@ -15,6 +15,7 @@ any case that newly answers 5xx. The finding's own route is excluded: changing
 that route's behaviour is the point of the fix. Labelled "auto-generated" in the
 UI and reports because it is a weaker guarantee than a real test suite.
 """
+
 from __future__ import annotations
 
 import logging
@@ -72,9 +73,13 @@ def cases_from_openapi(spec: dict[str, Any]) -> list[SmokeCase]:
             for p in [*(item.get("parameters") or []), *(op.get("parameters") or [])]
             if isinstance(p, dict) and p.get("in") == "path"
         }
-        concrete = _PARAM.sub(lambda m: _example_for(params.get(m.group(1), {})), raw_path)
+        concrete = _PARAM.sub(
+            lambda m: _example_for(params.get(m.group(1), {})), raw_path
+        )
         template = normalize_route_template(raw_path)
-        cases.append(SmokeCase(id=f"GET {template}", route_template=template, path=concrete))
+        cases.append(
+            SmokeCase(id=f"GET {template}", route_template=template, path=concrete)
+        )
         if len(cases) >= MAX_CASES:
             break
     return cases
@@ -85,7 +90,9 @@ async def _observe(base_url: str, cases: list[SmokeCase]) -> dict[str, int | Non
     async with ScopeLockedHttpClient(base_url=base_url) as client:
         for case in cases:
             try:
-                resp = await client.request(method="GET", url=case.path, is_attack=False)
+                resp = await client.request(
+                    method="GET", url=case.path, is_attack=False
+                )
                 statuses[case.id] = resp.status_code
             except Exception as exc:  # noqa: BLE001 - a dead target is data, not a crash
                 logger.debug("Smoke case %s failed: %s", case.id, exc)
@@ -97,7 +104,9 @@ async def record_baseline(base_url: str) -> SmokeBaseline | None:
     """Fetch /openapi.json from the ORIGINAL target and record every case's status."""
     try:
         async with ScopeLockedHttpClient(base_url=base_url) as client:
-            resp = await client.request(method="GET", url="/openapi.json", is_attack=False)
+            resp = await client.request(
+                method="GET", url="/openapi.json", is_attack=False
+            )
             if resp.status_code != 200:
                 return None
             spec = resp.json()
@@ -130,9 +139,14 @@ def compare(
     """
     excluded_ids = {
         f"{m.upper()} {normalize_route_template(r)}"
-        for r, m in ([exclude_route] if exclude_route else []) + list(exclude_routes or [])
+        for r, m in ([exclude_route] if exclude_route else [])
+        + list(exclude_routes or [])
     }
-    considered = [c for c in baseline.cases if c.id not in excluded_ids and _ok(baseline.statuses.get(c.id))]
+    considered = [
+        c
+        for c in baseline.cases
+        if c.id not in excluded_ids and _ok(baseline.statuses.get(c.id))
+    ]
     newly_failing: list[str] = []
     for c in considered:
         now = after.get(c.id)
@@ -141,7 +155,12 @@ def compare(
     # A brand-new server error anywhere is also a regression.
     for c in baseline.cases:
         before, now = baseline.statuses.get(c.id), after.get(c.id)
-        if c.id not in excluded_ids and now is not None and now >= 500 and (before is None or before < 500):
+        if (
+            c.id not in excluded_ids
+            and now is not None
+            and now >= 500
+            and (before is None or before < 500)
+        ):
             label = f"{c.id} ({before} -> {now})"
             if label not in newly_failing:
                 newly_failing.append(label)
@@ -171,4 +190,9 @@ async def run_against(
     exclude_route: tuple[str, str] | None = None,
     exclude_routes: list[tuple[str, str]] | None = None,
 ) -> FunctionalSuiteResult:
-    return compare(baseline, await _observe(base_url, baseline.cases), exclude_route, exclude_routes)
+    return compare(
+        baseline,
+        await _observe(base_url, baseline.cases),
+        exclude_route,
+        exclude_routes,
+    )

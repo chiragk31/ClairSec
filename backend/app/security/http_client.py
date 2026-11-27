@@ -9,6 +9,7 @@ Guarantees enforced in platform code:
 4. Request Ceiling: Enforces a hard budget ceiling on total requests per scan.
 5. Non-Destructive Policy: Disallows destructive HTTP verbs (e.g. DELETE).
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -68,12 +69,22 @@ class ScopeLockedHttpClient:
 
         self._target_scheme = parsed.scheme or "http"
         self._target_hostname = parsed.hostname
-        self._target_port = parsed.port or (80 if self._target_scheme == "http" else 443)
+        self._target_port = parsed.port or (
+            80 if self._target_scheme == "http" else 443
+        )
 
-        rps = rate_limit_rps if rate_limit_rps is not None else settings.scan_rate_limit_rps
+        rps = (
+            rate_limit_rps
+            if rate_limit_rps is not None
+            else settings.scan_rate_limit_rps
+        )
         self._rate_limit_rps = max(0.1, rps)
         self._min_interval = 1.0 / self._rate_limit_rps
-        self._max_requests = max_requests if max_requests is not None else settings.scan_max_attack_requests
+        self._max_requests = (
+            max_requests
+            if max_requests is not None
+            else settings.scan_max_attack_requests
+        )
         self._timeout = timeout_seconds
 
         self._request_count = 0
@@ -125,7 +136,9 @@ class ScopeLockedHttpClient:
         parsed_port = parsed.port or (80 if parsed.scheme == "http" else 443)
 
         # Host matching (case-insensitive)
-        if (parsed.hostname or "").lower() != self._target_hostname.lower() or parsed_port != self._target_port:
+        if (
+            parsed.hostname or ""
+        ).lower() != self._target_hostname.lower() or parsed_port != self._target_port:
             raise OffTargetRequestBlockedError(
                 f"Off-target request blocked: {resolved} is outside the allowed target scope "
                 f"({self._target_hostname}:{self._target_port}). THREAT_MODEL T9 and ETHICS §3 enforced."
@@ -178,7 +191,9 @@ class ScopeLockedHttpClient:
         resolved_url = self._validate_scope(url)
 
         if not self._client:
-            self._client = httpx.AsyncClient(timeout=self._timeout, follow_redirects=False)
+            self._client = httpx.AsyncClient(
+                timeout=self._timeout, follow_redirects=False
+            )
 
         if is_attack:
             self._attack_request_count += 1

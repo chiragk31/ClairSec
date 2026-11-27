@@ -11,6 +11,7 @@ Tests:
   - DiagnosticLoggingMiddleware (request_id generation, polling noise reduction, error logging).
   - FastAPIValidator diagnostic logging for invalid paths and entrypoints.
 """
+
 from __future__ import annotations
 
 import logging
@@ -37,6 +38,7 @@ from starlette.responses import JSONResponse
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. Contextvars & Log Filtering
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def test_set_and_get_log_context():
     clear_log_context()
@@ -108,6 +110,7 @@ def test_log_filter_enriches_record():
 # 2. Secret Redaction & Log Sanitization
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def test_redact_secrets_in_dict():
     data = {
         "project_name": "my-app",
@@ -147,6 +150,7 @@ def test_sanitize_log_str():
 # 3. Formatter & Traceback Output
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def test_terminal_formatter_output():
     formatter = ClairSecTerminalFormatter()
     record = logging.LogRecord(
@@ -177,6 +181,7 @@ def test_terminal_formatter_traceback():
         raise ValueError("Diagnostic failure reason")
     except ValueError:
         import sys
+
         exc_info = sys.exc_info()
 
     record = logging.LogRecord(
@@ -197,6 +202,7 @@ def test_terminal_formatter_traceback():
 # ─────────────────────────────────────────────────────────────────────────────
 # 4. Stage Tracing Context Manager
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def test_trace_stage_success(caplog):
     caplog.set_level(logging.INFO)
@@ -225,13 +231,16 @@ def test_trace_stage_failure(caplog):
     events = [getattr(r, "event", None) for r in records]
     assert "test.stage.started" in events
     assert "test.stage.failed" in events
-    failed_record = next(r for r in records if getattr(r, "event", None) == "test.stage.failed")
+    failed_record = next(
+        r for r in records if getattr(r, "event", None) == "test.stage.failed"
+    )
     assert failed_record.exc_info is not None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 5. Diagnostic Middleware
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 @pytest.mark.asyncio
 async def test_middleware_request_id_and_propagation():
@@ -302,6 +311,7 @@ async def test_middleware_polling_noise_reduction(caplog):
 # 6. Validator Diagnostic Logging
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def test_validator_nonexistent_directory_diagnostics(tmp_path: Path, caplog):
     caplog.set_level(logging.DEBUG)
     missing_dir = tmp_path / "does_not_exist_subdir"
@@ -312,7 +322,9 @@ def test_validator_nonexistent_directory_diagnostics(tmp_path: Path, caplog):
     assert any("does not exist" in err.lower() for err in result.errors)
 
     # Verify diagnostic logs recorded the missing path and candidates
-    val_records = [r for r in caplog.records if r.name == "app.services.fastapi_validator"]
+    val_records = [
+        r for r in caplog.records if r.name == "app.services.fastapi_validator"
+    ]
     assert any("does not exist" in r.message for r in val_records)
 
 
@@ -330,9 +342,13 @@ def test_validator_entrypoint_candidates_logging(tmp_path: Path, caplog):
     assert result.entry_point is None
 
     # Verify that the diagnostic logs recorded checked candidates
-    val_records = [r for r in caplog.records if r.name == "app.services.fastapi_validator"]
+    val_records = [
+        r for r in caplog.records if r.name == "app.services.fastapi_validator"
+    ]
     events = [getattr(r, "event", None) for r in val_records]
     assert "entrypoint.not_found" in events
-    not_found_rec = next(r for r in val_records if getattr(r, "event", None) == "entrypoint.not_found")
+    not_found_rec = next(
+        r for r in val_records if getattr(r, "event", None) == "entrypoint.not_found"
+    )
     assert "no_app_project" in not_found_rec.message
     assert "2 Python file(s)" in not_found_rec.message
