@@ -15,7 +15,11 @@ import os
 
 # Configure test environment before importing application modules
 os.environ.setdefault("TESTING", "true")
-os.environ.setdefault("MONGODB_URL", "mongodb://localhost:27017")
+# Tests are hermetic: always point at an unreachable port so the app takes its in-memory
+# (mongomock) fallback. With a real local MongoDB the app's Motor client binds to the
+# TestClient portal loop and async tests on pytest-asyncio's loop fail with "attached to a
+# different loop" (and would write into the developer's real database).
+os.environ["MONGODB_URL"] = "mongodb://127.0.0.1:9"
 os.environ.setdefault("WORKSPACE_ROOT", "~/.clairsec/test-workspaces")
 os.environ.setdefault("LLM_API_KEY", "test-mock-key")
 
