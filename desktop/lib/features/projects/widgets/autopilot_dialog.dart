@@ -175,6 +175,15 @@ class _AutopilotDialogState extends ConsumerState<AutopilotDialog> {
                           ),
                         ),
                       ],
+                      if (ap.cancelError != null) ...[
+                        const SizedBox(height: ClairSpacing.sm),
+                        Text(
+                          ap.cancelError!,
+                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                color: tokens.critical,
+                              ),
+                        ),
+                      ],
                       if (ap.error != null) ...[
                         const SizedBox(height: ClairSpacing.sm),
                         Text(
@@ -219,7 +228,10 @@ class _AutopilotDialogState extends ConsumerState<AutopilotDialog> {
                   TextButton(
                     onPressed: () async {
                       if (ap.isActive) {
-                        await ref.read(autopilotProvider.notifier).cancel();
+                        final cancelled =
+                            await ref.read(autopilotProvider.notifier).cancel();
+                        // Keep the dialog open when the server refused the cancel.
+                        if (!cancelled) return;
                       }
                       if (context.mounted) Navigator.of(context).pop();
                     },

@@ -15,6 +15,9 @@ class AutopilotState {
   final String? scanId;
   final bool minimised;
 
+  /// Set when cancelling the pipeline failed on the server; never overwritten by polling.
+  final String? cancelError;
+
   const AutopilotState({
     this.pipelineId,
     this.project,
@@ -26,6 +29,7 @@ class AutopilotState {
     this.fixHint,
     this.scanId,
     this.minimised = false,
+    this.cancelError,
   });
 
   bool get isActive => status == 'starting' || status == 'running';
@@ -82,32 +86,39 @@ class AutopilotState {
     return null;
   }
 
+  /// Pass an explicit `null` to clear [pipelineId], [error], [fixHint], [scanId] or
+  /// [cancelError]; omit the argument to keep the current value.
   AutopilotState copyWith({
-    String? pipelineId,
+    Object? pipelineId = _unset,
     ProjectRecord? project,
     String? status,
     Map<String, dynamic>? stages,
     DateTime? startedAt,
     DateTime? now,
-    String? error,
-    String? fixHint,
-    String? scanId,
+    Object? error = _unset,
+    Object? fixHint = _unset,
+    Object? scanId = _unset,
+    Object? cancelError = _unset,
     bool? minimised,
   }) {
     return AutopilotState(
-      pipelineId: pipelineId ?? this.pipelineId,
+      pipelineId: identical(pipelineId, _unset) ? this.pipelineId : pipelineId as String?,
       project: project ?? this.project,
       status: status ?? this.status,
       stages: stages ?? this.stages,
       startedAt: startedAt ?? this.startedAt,
       now: now ?? this.now,
-      error: error ?? this.error,
-      fixHint: fixHint ?? this.fixHint,
-      scanId: scanId ?? this.scanId,
+      error: identical(error, _unset) ? this.error : error as String?,
+      fixHint: identical(fixHint, _unset) ? this.fixHint : fixHint as String?,
+      scanId: identical(scanId, _unset) ? this.scanId : scanId as String?,
+      cancelError:
+          identical(cancelError, _unset) ? this.cancelError : cancelError as String?,
       minimised: minimised ?? this.minimised,
     );
   }
 }
+
+const Object _unset = Object();
 
 final autopilotProvider = NotifierProvider<AutopilotNotifier, AutopilotState>(() {
   return AutopilotNotifier();
@@ -115,6 +126,13 @@ final autopilotProvider = NotifierProvider<AutopilotNotifier, AutopilotState>(()
 
 class AutopilotNotifier extends Notifier<AutopilotState> {
   Timer? _timer;
+  bool _disposed = false;
+
+  /// Bumped whenever a run is (re)started or cancelled; responses that were requested
+  /// under an older generation are discarded.
+  int _generation = 0;
+  int _pollSeq = 0;
+  bool _pollInFlight = false;
 
   static Map<String, dynamic> _defaultStages() => {
         'import': {'status': 'completed', 'line': 'Project source verified'},
@@ -134,7 +152,10 @@ class AutopilotNotifier extends Notifier<AutopilotState> {
 
   @override
   AutopilotState build() {
+    _disposed = false;
     ref.onDispose(() {
+      _disposed = true;
+      _generation++;
       _timer?.cancel();
       _timer = null;
     });
@@ -143,6 +164,8 @@ class AutopilotNotifier extends Notifier<AutopilotState> {
 
   Future<void> startForProject(ProjectRecord project) async {
     _timer?.cancel();
+    final gen = ++_generation;
+    _pollInFlight = false;
     final startNow = DateTime.now().toUtc();
     state = AutopilotState(
       project: project,
@@ -156,7 +179,18 @@ class AutopilotNotifier extends Notifier<AutopilotState> {
     final service = ref.read(projectsServiceProvider);
     try {
       final res = await service.startPipeline(projectId: project.id);
+      // The notifier may have been disposed, restarted or cancelled while we awaited.
+      if (_disposed || gen != _generation) return;
       final pid = res['pipeline_id'] as String?;
+      if (state.status == 'cancelled') {
+        // The user cancelled before the server answered: stop what just started.
+        if (pid != null) {
+          try {
+            await service.cancelPipeline(pid);
+          } catch (_) {}
+        }
+        return;
+      }
       final createdAt = res['created_at'] is String
           ? DateTime.tryParse(res['created_at'] as String)
           : null;
@@ -168,6 +202,7 @@ class AutopilotNotifier extends Notifier<AutopilotState> {
       );
       _startPolling();
     } catch (e) {
+      if (_disposed || gen != _generation) return;
       state = state.copyWith(
         status: 'failed',
         error: e.toString(),
@@ -178,36 +213,53 @@ class AutopilotNotifier extends Notifier<AutopilotState> {
 
   void _startPolling() {
     _timer?.cancel();
-    final service = ref.read(projectsServiceProvider);
-    _timer = Timer.periodic(const Duration(seconds: 1), (_) async {
-      state = state.copyWith(now: DateTime.now().toUtc());
-      final pid = state.pipelineId;
-      if (pid == null) return;
-      try {
-        final p = await service.getPipeline(pid);
-        final nextStatus = p['status'] as String? ?? 'running';
-        final nextStages = p['stages'] is Map
-            ? Map<String, dynamic>.from(p['stages'] as Map)
-            : state.stages;
-        final createdAt = p['created_at'] is String
-            ? DateTime.tryParse(p['created_at'] as String)
-            : null;
-        state = state.copyWith(
-          status: nextStatus,
-          stages: nextStages,
-          startedAt: createdAt ?? state.startedAt,
-          now: DateTime.now().toUtc(),
-          error: p['error'] as String?,
-          fixHint: p['fix_hint'] as String?,
-          scanId: p['scan_id'] as String?,
-        );
-        if (nextStatus == 'completed' ||
-            nextStatus == 'failed' ||
-            nextStatus == 'cancelled') {
-          _timer?.cancel();
-        }
-      } catch (_) {}
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      unawaited(_tick());
     });
+  }
+
+  Future<void> _tick() async {
+    if (_disposed) return;
+    state = state.copyWith(now: DateTime.now().toUtc());
+    // Never overlap slow requests: a stale response must not overwrite newer state.
+    if (_pollInFlight) return;
+    final pid = state.pipelineId;
+    if (pid == null) return;
+
+    final gen = _generation;
+    final seq = ++_pollSeq;
+    _pollInFlight = true;
+    try {
+      final p = await ref.read(projectsServiceProvider).getPipeline(pid);
+      if (_disposed || gen != _generation || seq != _pollSeq) return;
+      if (state.status == 'cancelled') return;
+      final nextStatus = p['status'] as String? ?? 'running';
+      final nextStages = p['stages'] is Map
+          ? Map<String, dynamic>.from(p['stages'] as Map)
+          : state.stages;
+      final createdAt = p['created_at'] is String
+          ? DateTime.tryParse(p['created_at'] as String)
+          : null;
+      state = state.copyWith(
+        status: nextStatus,
+        stages: nextStages,
+        startedAt: createdAt ?? state.startedAt,
+        now: DateTime.now().toUtc(),
+        // Explicit nulls clear a previous error / hint / scan id (server is the truth).
+        error: p['error'] as String?,
+        fixHint: p['fix_hint'] as String?,
+        scanId: p['scan_id'] as String?,
+      );
+      if (nextStatus == 'completed' ||
+          nextStatus == 'failed' ||
+          nextStatus == 'cancelled') {
+        _timer?.cancel();
+      }
+    } catch (_) {
+      // Transient poll failure: keep the last known state and try again next tick.
+    } finally {
+      if (gen == _generation) _pollInFlight = false;
+    }
   }
 
   void minimise() {
@@ -218,14 +270,25 @@ class AutopilotNotifier extends Notifier<AutopilotState> {
     state = state.copyWith(minimised: false);
   }
 
-  Future<void> cancel() async {
-    _timer?.cancel();
+  /// Cancels the pipeline. Returns true only when the server confirmed the cancel (or
+  /// there was nothing to cancel yet); on failure the state stays as it was, polling
+  /// continues and [AutopilotState.cancelError] explains what went wrong.
+  Future<bool> cancel() async {
     final pid = state.pipelineId;
     if (pid != null) {
       try {
         await ref.read(projectsServiceProvider).cancelPipeline(pid);
-      } catch (_) {}
+      } catch (e) {
+        if (!_disposed) {
+          state = state.copyWith(cancelError: 'Could not cancel the pipeline: $e');
+        }
+        return false;
+      }
     }
-    state = state.copyWith(status: 'cancelled', minimised: false);
+    if (_disposed) return true;
+    _timer?.cancel();
+    if (pid != null) _generation++;
+    state = state.copyWith(status: 'cancelled', minimised: false, cancelError: null);
+    return true;
   }
 }
