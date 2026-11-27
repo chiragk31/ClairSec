@@ -42,6 +42,18 @@ def _is_retryable_transport_error(err: Exception) -> bool:
     return False
 
 
+def _strict_anthropic_schema(node: Any) -> Any:
+    """Recursively add additionalProperties: false on every object schema for Anthropic."""
+    if isinstance(node, dict):
+        out = {k: _strict_anthropic_schema(v) for k, v in node.items()}
+        if out.get("type") == "object" and "additionalProperties" not in out:
+            out["additionalProperties"] = False
+        return out
+    if isinstance(node, list):
+        return [_strict_anthropic_schema(item) for item in node]
+    return node
+
+
 class AnthropicProvider:
     """
     Official Anthropic SDK implementation pinned to claude-opus-5.
@@ -114,7 +126,7 @@ class AnthropicProvider:
                     "effort": "high",
                     "format": {
                         "type": "json_schema",
-                        "schema": schema.model_json_schema(),
+                        "schema": _strict_anthropic_schema(schema.model_json_schema()),
                     },
                 },
             }

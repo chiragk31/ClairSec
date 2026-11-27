@@ -800,6 +800,52 @@ Still manual: launching the Flutter app and clicking through it; real Anthropic 
 
 The Fixer takes each runtime-confirmed vulnerability, reads only the affected file from `scan_workspace/` (never the user's original project), and asks the configured LLM (using `fixer.generate_patch.v1` with schema validation and one repair retry) for a minimal unified diff. When running with the offline mock provider on the demo fixture, it uses built-in canonical diffs; otherwise, if the model cannot produce a valid patch it records a clear `no_patch_reason` for the Fix Review screen. Every proposed diff is checked by the pure-Python `PatchEngine` against path containment (`C2.1`/`C2.2`/`C2.4`), a 256 KB size cap, and `ast.parse` syntax validation before being written to `modified_workspace/` for the Verifier to re-test.
 
+```text
+Date: 2026-11-28
+Phase / Task: 13-issue bug-fix round (Issues 1-13)
+What was implemented:
+  - Issues 1-3 (f455489, e5a44e0, cb244d7): Async AST route extraction + relative paths,
+    Builder LLM graceful fallback, OAuth2 form login, request-ceiling skipped_budget +
+    partial scan state, Verifier <redacted> token resolution via principals, Posture
+    errored/skipped coverage exclusion & limited_coverage state, PromptRegistry brace fix,
+    Fixer no_patch_reason + UI empty-state reason, plus Anthropic structured-output
+    additionalProperties:false schema fix.
+  - Issue 10 (8ebb5f7): Configurable scan/LLM budgets, smoke-suite exclusion from attack
+    budget, bounded Builder context, used/limit UI display.
+  - Issue 13 (5975f74): Project env_vars (AST/.env.example/crash-log detection, secret
+    masking, PUT /api/projects/{id}/env, container env passing, early container-exit check).
+  - Issue 5 (a5320e1): Sanitized Windows-only requirements, pyproject PEP 621/Poetry dep
+    extraction, conditional gcc/libpq-dev, AST FastAPI app attribute & subfolder PYTHONPATH,
+    30-line build log tail.
+  - Issue 9 (8aaeb42): DeepSeek httpx provider, FallbackProvider chain, Ollama num_ctx/retry
+    fixes, offline mode downgrade, PUT /api/system/llm + Settings UI.
+  - Issue 12 (91472a9): Fixed synchronous setState inside MouseRegion.onEnter/onExit in
+    AppShell and CsCard.
+  - Issue 7 (26a3f8d): Workspace copy ignore patterns, Dockerfile pip layer caching before
+    COPY . ., exponential-backoff health polling, stage_durations tracking.
+  - Issue 6 (3e1e1b4): Autopilot client-side server-timestamp timers, Minimise + persistent
+    AppShell chip, Cancel wiring.
+  - Issue 11 (1ff38a1): Cascade DELETE /api/projects/{id} (409 on running jobs unless
+    force=true, contained rmtree, source_path untouched) + DeleteProjectDialog.
+  - Issue 4 (3fec544): Created-at descending + id tie-break sorting for projects, scans,
+    and reports in backend repositories/reporting and Flutter providers.
+  - Issue 8 (9ef5eab): Shared ClairDateFormat helper (local timezone, relative time,
+    scan duration) across Projects, Scans, Dashboard, Scan Detail, and Reports.
+Tests/checks run (measured):
+  - Backend: 409 passed, 15 deselected (-m "not docker and not llm") after Issue 4;
+    re-running after final anthropic_provider.py edit.
+  - Flutter: flutter analyze (0 issues), flutter test (121 passed, including tokens
+    compliance test).
+Known limitations / unverified in this run:
+  - Docker Desktop / com.docker.service is stopped on this Windows host and could not be
+    started without elevation: -m docker tests, live E2E scans on vulnerable_fastapi_app /
+    secure_fastapi_app, live GitHub repo Docker builds (Issue 5), and live before/after
+    Docker timings (Issue 7) remain unverified with a live daemon.
+  - Live Anthropic Fixer test reached api.anthropic.com with valid schema after the
+    additionalProperties fix, but returned HTTP 400 (insufficient API credits); Ollama
+    had no models pulled and DEEPSEEK_API_KEY was unset.
+```
+
 ## Do not record here
 
 - secrets
