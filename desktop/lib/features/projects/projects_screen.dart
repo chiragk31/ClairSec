@@ -98,9 +98,13 @@ class _ProjectCard extends ConsumerWidget {
     );
     if (confirmed != true || !context.mounted) return;
     try {
-      await ref.read(projectsProvider.notifier).deleteProject(project.id);
+      final res =
+          await ref.read(projectsProvider.notifier).deleteProject(project.id);
       ref.invalidate(scansProvider);
       ref.invalidate(allFindingsProvider);
+      if (res['partial'] == true && context.mounted) {
+        await _showPartialDeleteDialog(context, project.name, res);
+      }
     } catch (e) {
       if (!context.mounted) return;
       final force = await showDialog<bool>(
@@ -121,11 +125,49 @@ class _ProjectCard extends ConsumerWidget {
         ),
       );
       if (force == true && context.mounted) {
-        await ref.read(projectsProvider.notifier).deleteProject(project.id, force: true);
+        final res = await ref
+            .read(projectsProvider.notifier)
+            .deleteProject(project.id, force: true);
         ref.invalidate(scansProvider);
         ref.invalidate(allFindingsProvider);
+        if (res['partial'] == true && context.mounted) {
+          await _showPartialDeleteDialog(context, project.name, res);
+        }
       }
     }
+  }
+
+  /// The backend answers HTTP 207 when cleanup was incomplete: the project and its
+  /// data are kept and every step is reported, so tell the user what is left.
+  Future<void> _showPartialDeleteDialog(
+    BuildContext context,
+    String name,
+    Map<String, dynamic> result,
+  ) {
+    final items = (result['items'] as List? ?? const [])
+        .whereType<Map>()
+        .where((i) => i['ok'] != true)
+        .map((i) => '${i['step']}: ${i['detail'] ?? 'failed'}')
+        .toList();
+    return showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete incomplete'),
+        content: SingleChildScrollView(
+          child: Text(
+            '"$name" was NOT deleted because some cleanup steps failed. '
+            'Nothing was removed from the database, so you can retry.\n\n'
+            '${items.join('\n')}',
+          ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
   }
 
   @override

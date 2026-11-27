@@ -6,6 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from fastapi.responses import JSONResponse
 from fastapi import APIRouter, Depends, HTTPException, status
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel
@@ -291,10 +292,9 @@ async def delete_project(
         ) from exc
 
     if result.get("partial"):
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=result,
-        )
+        # Structured multi-status result (item by item), never a 500: the project record
+        # and its data were kept because cleanup was incomplete.
+        return JSONResponse(status_code=status.HTTP_207_MULTI_STATUS, content=result)
     return result
 
 

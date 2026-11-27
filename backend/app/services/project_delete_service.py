@@ -10,13 +10,18 @@ Deletes a project and everything related to it in strict order:
   6. Delete report files under WORKSPACE_ROOT/reports/<scan_id>/ (contained; refuse symlinks).
   7. Delete DB documents across jobs, pipelines, scans, scan_counters, agent_events,
      test_cases, findings, patches, verification_results, reports, replays,
-     assistant_conversations.
+     assistant_conversations. ONLY when steps 2-6 fully succeeded: otherwise the
+     project record and its data are kept so nothing is orphaned.
   8. Delete the projects document last.
+
+force=True cancels running work and waits (bounded by FORCE_STOP_TIMEOUT_S) for it to
+stop before touching its workspace. A partial result is reported item by item.
 
 Never touches project.source_path (user's original source folder).
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 import shutil
@@ -31,6 +36,9 @@ from app.database.repositories import ProjectRepository
 from app.services.task_registry import task_registry
 
 logger = logging.getLogger(__name__)
+
+# How long force=True waits for cancelled scans/pipelines/jobs to actually stop.
+FORCE_STOP_TIMEOUT_S = 8.0
 
 
 class ProjectRunningError(Exception):
@@ -57,6 +65,40 @@ def _safe_rmtree_contained(target: Path, allowed_root: Path) -> tuple[bool, str 
     return True, None
 
 
+async def _wait_for_work_to_stop(
+    db: AsyncIOMotorDatabase, task_ids: list[str], job_ids: list[str]
+) -> list[str]:
+    """Wait up to FORCE_STOP_TIMEOUT_S for cancelled tasks/jobs. Returns what is still active."""
+    if not task_ids and not job_ids:
+        return []
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + FORCE_STOP_TIMEOUT_S
+
+    tasks = {}
+    for tid in task_ids:
+        t = task_registry.get_task(tid)
+        if t is not None and not t.done():
+            tasks[tid] = t
+    if tasks:
+        await asyncio.wait(list(tasks.values()), timeout=max(0.0, deadline - loop.time()))
+    alive = [tid for tid, t in tasks.items() if not t.done()]
+
+    # Jobs run inside JobService; the runner confirms a stop by moving the stage to
+    # "cancelled" (or finishing). Poll until then, within the same deadline.
+    pending = list(job_ids)
+    while pending:
+        remaining = []
+        for jid in pending:
+            doc = await db["jobs"].find_one({"id": jid})
+            if doc and doc.get("stage") not in ("cancelled", "ready", "failed"):
+                remaining.append(jid)
+        pending = remaining
+        if not pending or loop.time() >= deadline:
+            break
+        await asyncio.sleep(0.25)
+    return alive + [f"job {j}" for j in pending]
+
+
 async def delete_project_cascade(
     project_id: str,
     db: AsyncIOMotorDatabase,
@@ -76,6 +118,8 @@ async def delete_project_cascade(
     running_pipes = await db["pipelines"].find({"project_id": project_id, "status": "running"}).to_list(length=100)
     running_jobs = await db["jobs"].find({"project_id": project_id, "status": {"$in": ["pending", "running"]}}).to_list(length=100)
 
+    to_wait: list[str] = []
+    job_ids: list[str] = []
     if running_scans or running_pipes or running_jobs:
         if not force:
             raise ProjectRunningError(
@@ -84,18 +128,22 @@ async def delete_project_cascade(
                 f"{len(running_jobs)} isolation job(s) are currently running."
             )
         # Cancel active work first
-        for s in running_scans:
-            sid = s.get("id")
+        for s_ in running_scans:
+            sid = s_.get("id")
             if sid:
+                to_wait.append(sid)
                 task_registry.request_cancellation(sid)
                 await db["scans"].update_one({"id": sid}, {"$set": {"state": "cancelled", "terminal_reason": "project_deleted"}})
-        for p in running_pipes:
-            pid = p.get("id")
+        for p_ in running_pipes:
+            pid = p_.get("id")
             if pid:
+                to_wait.append(pid)
+                task_registry.request_cancellation(pid)
                 await db["pipelines"].update_one({"id": pid}, {"$set": {"status": "cancelled"}})
-        for j in running_jobs:
-            jid = j.get("id")
+        for j_ in running_jobs:
+            jid = j_.get("id")
             if jid:
+                job_ids.append(jid)
                 await db["jobs"].update_one({"id": jid}, {"$set": {"status": "cancelled", "cancel_requested": True}})
 
     # Collect scan_ids for this project before deleting scans
@@ -104,7 +152,26 @@ async def delete_project_cascade(
 
     steps: dict[str, Any] = {}
     errors: list[str] = []
+    items: list[dict[str, Any]] = []
     id8 = project_id[:8]
+
+    def _item(step: str, ok: bool, detail: str | None = None) -> None:
+        items.append({"step": step, "ok": ok, "detail": detail})
+
+    # 1b. force=True: wait (bounded) until cancelled work has really stopped. Deleting a
+    # workspace under a live task would corrupt it, so a task that will not stop blocks
+    # file and DB deletion and the project is kept.
+    still_running = await _wait_for_work_to_stop(db, to_wait, job_ids)
+    if to_wait or job_ids:
+        if still_running:
+            msg = (
+                f"Could not stop running work within {FORCE_STOP_TIMEOUT_S:.0f}s: "
+                + ", ".join(still_running)
+            )
+            errors.append(msg)
+            _item("stop_running_work", False, msg)
+        else:
+            _item("stop_running_work", True, f"stopped {len(to_wait) + len(job_ids)} task(s)")
 
     # 2-4. Docker cleanup (containers, networks, images including patched)
     def _docker_cleanup() -> dict[str, Any]:
@@ -150,7 +217,7 @@ async def delete_project_cascade(
                         except Exception as exc:
                             res["errors"].append(f"image {tag}: {exc}")
         except Exception as exc:
-            # Docker daemon may be stopped; record as non-fatal note unless containers existed
+            # Docker daemon may be stopped; the caller decides whether that is fatal.
             res["docker_unavailable"] = str(exc)
         return res
 
@@ -158,23 +225,59 @@ async def delete_project_cascade(
     steps["docker"] = docker_res
     if docker_res.get("errors"):
         errors.extend(docker_res["errors"])
+        for e in docker_res["errors"]:
+            _item("docker." + e.split(" ", 1)[0], False, e)
+    if docker_res.get("docker_unavailable"):
+        status_val = str(getattr(getattr(project, "isolation_status", None), "value", "pending"))
+        has_runtime_records = bool(
+            getattr(project, "container_id", None)
+            or getattr(project, "proxy_container_id", None)
+            or getattr(project, "container_name", None)
+            or status_val != "pending"
+        )
+        if has_runtime_records:
+            msg = (
+                "Docker is unavailable, so this project's containers/networks/images "
+                f"could not be removed and may be orphaned: {docker_res['docker_unavailable']}"
+            )
+            errors.append(msg)
+            _item("docker.unavailable", False, msg)
+        else:
+            _item("docker.unavailable", True, "Docker not reachable; project has no container records")
+    elif not docker_res.get("errors"):
+        _item(
+            "docker",
+            True,
+            f"{docker_res['containers_removed']} container(s), "
+            f"{docker_res['networks_removed']} network(s), "
+            f"{docker_res['images_removed']} image(s) removed",
+        )
 
     # 5. Workspace deletion (contained in WORKSPACE_ROOT)
     ws_root = Path(settings.workspace_root or "~/.clairsec/workspaces").expanduser().resolve()
     proj_ws = ws_root / project_id
-    try:
-        ok, err = await anyio.to_thread.run_sync(_safe_rmtree_contained, proj_ws, ws_root)
-        steps["workspace"] = {"deleted": ok, "path": str(proj_ws), "error": err}
-        if not ok and err:
-            errors.append(err)
-    except Exception as exc:
-        steps["workspace"] = {"deleted": False, "path": str(proj_ws), "error": str(exc)}
-        errors.append(f"workspace: {exc}")
+    if still_running:
+        steps["workspace"] = {"deleted": False, "path": str(proj_ws), "error": "work still running; workspace kept"}
+        _item("workspace", False, "work still running; workspace kept")
+    else:
+        try:
+            ok, err = await anyio.to_thread.run_sync(_safe_rmtree_contained, proj_ws, ws_root)
+            steps["workspace"] = {"deleted": ok, "path": str(proj_ws), "error": err}
+            if not ok and err:
+                errors.append(err)
+            _item("workspace", ok, err)
+        except Exception as exc:
+            steps["workspace"] = {"deleted": False, "path": str(proj_ws), "error": str(exc)}
+            errors.append(f"workspace: {exc}")
+            _item("workspace", False, str(exc))
 
     # 6. Report files deletion (contained in WORKSPACE_ROOT/reports)
     reports_root = (ws_root / "reports").resolve()
     deleted_report_dirs = 0
+    report_errors: list[str] = []
     for sid in scan_ids:
+        if still_running:
+            break
         rdir = reports_root / sid
         try:
             ok, err = await anyio.to_thread.run_sync(_safe_rmtree_contained, rdir, reports_root)
@@ -182,9 +285,27 @@ async def delete_project_cascade(
                 deleted_report_dirs += 1
             elif not ok and err:
                 errors.append(err)
+                report_errors.append(err)
         except Exception as exc:
             errors.append(f"report dir {sid}: {exc}")
+            report_errors.append(f"report dir {sid}: {exc}")
     steps["report_files"] = {"scan_dirs_cleaned": deleted_report_dirs}
+    _item("report_files", not report_errors and not still_running, "; ".join(report_errors) or None)
+
+    # 7. DB deletes happen ONLY after docker + file steps succeeded. Otherwise keep the
+    # project record and every scan/finding so nothing is left dangling.
+    if errors:
+        steps["database"] = {"skipped": True, "reason": "earlier cleanup steps failed; data kept"}
+        _item("database", False, "skipped: earlier cleanup steps failed; project data kept")
+        _item("project", False, "kept: cleanup incomplete; retry the delete once the errors are fixed")
+        return {
+            "deleted": False,
+            "partial": True,
+            "project_id": project_id,
+            "steps": steps,
+            "items": items,
+            "errors": errors,
+        }
 
     # 7. Delete database documents across all related collections
     db_counts: dict[str, int] = {}
@@ -234,22 +355,28 @@ async def delete_project_cascade(
 
     steps["database"] = db_counts
 
-    # 8. Delete the projects document LAST only if no fatal errors occurred
+    # 8. Delete the projects document LAST only if no errors occurred
     if errors:
+        _item("database", False, "; ".join(e for e in errors if e.startswith("db.")))
+        _item("project", False, "kept: database cleanup incomplete")
         return {
             "deleted": False,
             "partial": True,
             "project_id": project_id,
             "steps": steps,
+            "items": items,
             "errors": errors,
         }
+    _item("database", True, None)
 
     del_res = await db["projects"].delete_one({"id": project_id})
     steps["project"] = {"deleted": int(getattr(del_res, "deleted_count", 0)) == 1}
+    _item("project", True, None)
     return {
         "deleted": True,
         "partial": False,
         "project_id": project_id,
         "steps": steps,
+        "items": items,
         "errors": [],
     }
