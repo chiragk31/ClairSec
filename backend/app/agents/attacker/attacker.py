@@ -84,6 +84,42 @@ def resolve_path_template(
     return path
 
 
+_PATH_PARAM_RE = re.compile(r"{([^{}:]+)(?::[^{}]*)?}")
+
+# Placeholders that are clearly not object identifiers (representation / paging selectors).
+_NON_ID_PARAMS = frozenset(
+    {"format", "fmt", "lang", "language", "locale", "ext", "extension", "version",
+     "ver", "v", "page", "limit", "offset", "sort", "tab", "theme"}
+)
+# File-path placeholders belong to the path-traversal category, not BOLA.
+_FILE_PARAMS = frozenset({"filename", "file_name", "file_path", "filepath", "path"})
+
+
+def _bola_skip_reason(route_template: str) -> str | None:
+    """Return why a parametrised route is not BOLA-tested, or None when it must be tested.
+
+    Every route with an object-id style path parameter is tested; only clearly non-id
+    placeholders and the `/.../{user_id}` profile routes are excluded (and recorded).
+    """
+    params = [p.strip().lower() for p in _PATH_PARAM_RE.findall(route_template)]
+    if not params:
+        return None
+    id_params = [p for p in params if p not in _NON_ID_PARAMS and p not in _FILE_PARAMS]
+    if not id_params:
+        return (
+            "BOLA not applicable: path parameter(s) "
+            + ", ".join(sorted(set(params)))
+            + " are not object identifiers (file-path parameters are covered by the "
+            "path-traversal category)."
+        )
+    if route_template.endswith("/{user_id}"):
+        return (
+            "Not BOLA-tested: /{user_id} routes are user-profile lookups that are "
+            "covered by the BFLA/BOPLA categories; excluded to avoid false positives."
+        )
+    return None
+
+
 class AttackerAgent:
     """
     Autonomous Attacker Agent for API security testing.
@@ -165,6 +201,7 @@ class AttackerAgent:
         headers: dict[str, str] | None = None,
         reason: str,
         all_tests: list[TestCaseRecord],
+        rule_id: str = "POLICY_SKIP",
     ) -> TestCaseRecord:
         logger.info(
             "Skipping test case by non-destructive policy: %s %s (%s)",
@@ -199,7 +236,7 @@ class AttackerAgent:
             },
             oracle_result={
                 "fired": False,
-                "rule_id": "POLICY_SKIP",
+                "rule_id": rule_id,
                 "rationale": reason,
             },
             status="skipped_policy",
@@ -366,12 +403,28 @@ class AttackerAgent:
             # ─────────────────────────────────────────────────────────────────
             # Category 1: BOLA (Broken Object Level Authorization / CWE-639)
             # ─────────────────────────────────────────────────────────────────
-            bola_routes = [
-                r for r in context.routes
-                if "{" in r.route_template
-                and any(k in r.route_template for k in ("doc", "note", "order", "post", "account", "ticket", "record", "{id}", "{item_id}", "{resource_id}"))
-                and not r.route_template.endswith("/{user_id}")
-            ]
+            bola_routes = []
+            for r in context.routes:
+                if "{" not in r.route_template:
+                    continue
+                skip_reason = _bola_skip_reason(r.route_template)
+                if skip_reason is None:
+                    bola_routes.append(r)
+                    continue
+                # Deliberately not tested: record it so counters/coverage stay honest.
+                skip_method = r.method if r.method in ("GET", "HEAD") else "GET"
+                await self._record_policy_skip(
+                    scan_id=context.scan_id,
+                    category=BOLAOracle.CATEGORY,
+                    route_template=r.route_template,
+                    method=skip_method,
+                    principal_id=alice.user_id,
+                    target_path=r.route_template,
+                    headers=None,
+                    reason=skip_reason,
+                    all_tests=all_tests,
+                    rule_id="SCOPE_SKIP",
+                )
 
             for route in bola_routes:
                 if budget_exhausted:
