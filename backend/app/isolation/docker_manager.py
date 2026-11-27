@@ -21,6 +21,7 @@ SECURITY requirements enforced here (THREAT_MODEL C3.1–C3.5):
   - All Docker output/errors are treated as untrusted text (logged, never eval'd).
   - Cleanup is called on every failure path.
 """
+
 from __future__ import annotations
 
 import logging
@@ -121,6 +122,7 @@ def _diagnose_build_failure(log_lines: list[str]) -> str | None:
 
     return None
 
+
 _IMAGE_PREFIX = "clairsec-image"
 _CONTAINER_PREFIX = "clairsec-target"
 _PROXY_PREFIX = "clairsec-proxy"
@@ -140,8 +142,28 @@ ENV PYTHONPATH=/app
 {sys_deps_directive}
 WORKDIR /app
 
-# Copy the project, then install from its manifest (as root). The whole tree is
-# copied first so manifests that include others (`-r base.txt`) resolve.
+# Copy dependency manifest first for Docker layer caching, then install as root.
+COPY {dep_file} ./{dep_file}
+RUN pip install --no-cache-dir -r {dep_file} && \
+    (python -c "import uvicorn" 2>/dev/null || pip install --no-cache-dir "uvicorn[standard]")
+
+COPY . .
+{user_directive}
+EXPOSE {port}
+
+{cmd_directive}
+"""
+
+_DOCKERFILE_FULLCOPY_TEMPLATE = """\
+FROM {base_image}
+
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONPATH=/app
+{sys_deps_directive}
+WORKDIR /app
+
+# Full copy first so manifests that include others (`-r base.txt`) resolve.
 COPY . .
 RUN pip install --no-cache-dir -r {dep_file} && \
     (python -c "import uvicorn" 2>/dev/null || pip install --no-cache-dir "uvicorn[standard]")
@@ -279,9 +301,15 @@ class DockerManager:
                     net_name,
                     driver="bridge",
                     internal=True,
-                    labels={"managed-by": "clairsec", "project-id": project_id, "role": "target-internal"},
+                    labels={
+                        "managed-by": "clairsec",
+                        "project-id": project_id,
+                        "role": "target-internal",
+                    },
                 )
-                logger.info("Created internal target network '%s' (internal=True)", net_name)
+                logger.info(
+                    "Created internal target network '%s' (internal=True)", net_name
+                )
                 return net
             except docker.errors.APIError:
                 return self._client.networks.get(net_name)
@@ -363,7 +391,9 @@ class DockerManager:
         and --app-dir for nested entry points (C3.2, C9).
         """
         entry_posix = entry_point.replace("\\", "/").strip("/")
-        dep_posix = dependency_file.replace("\\", "/").strip("/") if dependency_file else None
+        dep_posix = (
+            dependency_file.replace("\\", "/").strip("/") if dependency_file else None
+        )
         port = str(settings.docker_target_port)
         base_image = settings.docker_base_image
         app_attr = _detect_fastapi_attr(workspace_path / entry_posix)
@@ -411,18 +441,30 @@ class DockerManager:
         dep_blob = ""
         if dep_posix and (workspace_path / dep_posix).is_file():
             try:
-                dep_blob = (workspace_path / dep_posix).read_text(encoding="utf-8", errors="replace").lower()
+                dep_blob = (
+                    (workspace_path / dep_posix)
+                    .read_text(encoding="utf-8", errors="replace")
+                    .lower()
+                )
             except OSError:
                 pass
         sys_deps_directive = ""
-        if any(pkg in dep_blob for pkg in ("psycopg2", "mysqlclient", "uwsgi", "greenlet")):
+        if any(
+            pkg in dep_blob for pkg in ("psycopg2", "mysqlclient", "uwsgi", "greenlet")
+        ):
             sys_deps_directive = (
                 "\nRUN apt-get update && apt-get install -y --no-install-recommends "
                 "gcc libpq-dev python3-dev && rm -rf /var/lib/apt/lists/*\n"
             )
 
         if dep_posix and dep_posix.endswith(".txt"):
-            content = _DOCKERFILE_TEMPLATE.format(
+            has_nested_include = any(
+                ln.strip().startswith(("-r ", "--requirement"))
+                for ln in dep_blob.splitlines()
+            )
+            # Also if dep_posix is in a subfolder, ensure parent dirs exist or use fullcopy
+            tmpl = _DOCKERFILE_FULLCOPY_TEMPLATE if (has_nested_include or "/" in dep_posix) else _DOCKERFILE_TEMPLATE
+            content = tmpl.format(
                 base_image=base_image,
                 sys_deps_directive=sys_deps_directive,
                 dep_file=dep_posix,
@@ -503,7 +545,7 @@ class DockerManager:
         )
         try:
             self._client.images.pull(image)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise IsolationError(
                 f"Could not pull base image {image}: {exc}\n"
                 "\nCheck your internet connection and that Docker Desktop is "
@@ -583,9 +625,7 @@ class DockerManager:
             omitted = len(all_lines) - len(tail)
             build_output = "\n".join(tail)
             if omitted > 0:
-                build_output = (
-                    f"... ({omitted} earlier lines omitted)\n{build_output}"
-                )
+                build_output = f"... ({omitted} earlier lines omitted)\n{build_output}"
 
             diagnosis = _diagnose_build_failure(all_lines)
             logger.error(
@@ -603,9 +643,7 @@ class DockerManager:
             message = f"Docker build failed for project {project_id}: {exc.msg}\n"
             if diagnosis:
                 message += f"\nLikely cause: {diagnosis}\n"
-            message += (
-                f"\nBuild output (last {len(tail)} lines):\n{build_output}"
-            )
+            message += f"\nBuild output (last {len(tail)} lines):\n{build_output}"
             raise IsolationError(message) from exc
 
         except (ReadTimeout, ReqConnectionError) as exc:
@@ -636,7 +674,7 @@ class DockerManager:
                 "layer cache and are much faster."
             ) from exc
 
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             elapsed = time.perf_counter() - t0
             logger.exception(
                 "Unexpected error building image %s for project %s after %.3fs: %s",
@@ -686,7 +724,11 @@ class DockerManager:
 
         # /tmp is the only writable place; the app runs from a copy in it (see _writable_cmd),
         # so it needs room for the project plus whatever the app writes (SQLite, MontyDB...).
-        tmpfs_config = {"/tmp": "rw,noexec,nosuid,size=256m"} if settings.docker_read_only else None
+        tmpfs_config = (
+            {"/tmp": "rw,noexec,nosuid,size=256m"}
+            if settings.docker_read_only
+            else None
+        )
 
         container_env = dict(environment) if environment else {}
         env_keys = sorted(list(container_env.keys()))
@@ -722,12 +764,20 @@ class DockerManager:
                 "read_only": settings.docker_read_only,
                 "tmpfs": tmpfs_config,
                 "volumes": {},  # Never mount host files or Docker socket (C3.1)
-                "labels": {"managed-by": "clairsec", "project-id": project_id, "role": "target"},
+                "labels": {
+                    "managed-by": "clairsec",
+                    "project-id": project_id,
+                    "role": "target",
+                },
             }
             if command is not None:
                 run_kwargs["command"] = command
             elif image_tag == settings.docker_base_image:
-                run_kwargs["command"] = ["python3", "-c", "import time; time.sleep(3600)"]
+                run_kwargs["command"] = [
+                    "python3",
+                    "-c",
+                    "import time; time.sleep(3600)",
+                ]
 
             container = self._client.containers.run(**run_kwargs)
             elapsed = time.perf_counter() - t0
@@ -753,7 +803,7 @@ class DockerManager:
             raise IsolationError(
                 f"Image {image_tag} not found when starting container: {exc}"
             ) from exc
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             elapsed = time.perf_counter() - t0
             logger.exception(
                 "Failed to start container %s after %.3fs: %s",
@@ -766,7 +816,9 @@ class DockerManager:
                 f"Failed to start container for project {project_id}: {exc}"
             ) from exc
 
-    def ensure_internal_network(self, net_name: str, project_id: str) -> docker.models.networks.Network:
+    def ensure_internal_network(
+        self, net_name: str, project_id: str
+    ) -> docker.models.networks.Network:
         """Create or retrieve an internal bridge network (internal=True, C3.3)."""
         try:
             net = self._client.networks.get(net_name)
@@ -778,9 +830,15 @@ class DockerManager:
                     net_name,
                     driver="bridge",
                     internal=True,
-                    labels={"managed-by": "clairsec", "project-id": project_id, "role": "target-internal"},
+                    labels={
+                        "managed-by": "clairsec",
+                        "project-id": project_id,
+                        "role": "target-internal",
+                    },
                 )
-                logger.info("Created internal target network '%s' (internal=True)", net_name)
+                logger.info(
+                    "Created internal target network '%s' (internal=True)", net_name
+                )
                 return net
             except docker.errors.APIError:
                 return self._client.networks.get(net_name)
@@ -825,7 +883,10 @@ class DockerManager:
                 image=settings.docker_base_image,
                 name=p_name,
                 command=[
-                    "python", "-u", "-c", _PROXY_SCRIPT,
+                    "python",
+                    "-u",
+                    "-c",
+                    _PROXY_SCRIPT,
                     target_base,
                     "8080",
                 ],
@@ -834,7 +895,11 @@ class DockerManager:
                 # Bind container port 8080 to a random port on 127.0.0.1 ONLY (C7.1)
                 ports={"8080/tcp": ("127.0.0.1", None)},
                 environment={},
-                labels={"managed-by": "clairsec", "project-id": project_id, "role": "scanner-proxy"},
+                labels={
+                    "managed-by": "clairsec",
+                    "project-id": project_id,
+                    "role": "scanner-proxy",
+                },
             )
 
             # Attach proxy to the target's internal network so it can reach the target
@@ -863,7 +928,7 @@ class DockerManager:
             )
             return proxy_container.id, host_port
 
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             elapsed = time.perf_counter() - t0
             logger.exception(
                 "Failed to start scanner proxy %s after %.3fs: %s",
@@ -912,7 +977,9 @@ class DockerManager:
     def cleanup_patched_target(self, project_id: str, patch_id: str) -> None:
         """Stop and tear down patched target container, proxy, network, and image."""
         self._remove_container_by_name(self.patched_proxy_name(project_id, patch_id))
-        self._remove_container_by_name(self.patched_container_name(project_id, patch_id))
+        self._remove_container_by_name(
+            self.patched_container_name(project_id, patch_id)
+        )
         self._remove_network(self.patched_network_name(project_id, patch_id))
         tag = self.patched_image_tag(project_id, patch_id)
         try:
@@ -939,7 +1006,9 @@ class DockerManager:
                     return int(p_mappings[0]["HostPort"])
             return None
         except Exception as exc:  # noqa: BLE001
-            logger.debug("Could not get proxy port for %s: %s", proxy_container_id_or_name, exc)
+            logger.debug(
+                "Could not get proxy port for %s: %s", proxy_container_id_or_name, exc
+            )
             return None
 
     def get_host_port(self, container_id: str) -> int | None:
@@ -955,7 +1024,9 @@ class DockerManager:
                     return int(mappings[0]["HostPort"])
             return None
         except Exception as exc:  # noqa: BLE001
-            logger.debug("Could not get host port for container %s: %s", container_id[:12], exc)
+            logger.debug(
+                "Could not get host port for container %s: %s", container_id[:12], exc
+            )
             return None
 
     def stop_proxy(self, project_id: str) -> None:
@@ -970,7 +1041,10 @@ class DockerManager:
             container.remove(force=True)
             logger.info("Stopped and removed container %s", container_id[:12])
         except docker.errors.NotFound:
-            logger.debug("Container %s not found during stop — already removed", container_id[:12])
+            logger.debug(
+                "Container %s not found during stop — already removed",
+                container_id[:12],
+            )
         except Exception as exc:  # noqa: BLE001
             logger.error("Error stopping container %s: %s", container_id[:12], exc)
 
@@ -1032,10 +1106,16 @@ class DockerManager:
                         try:
                             _, host_port = self.start_proxy(project_id, target_name)
                         except Exception as exc:  # noqa: BLE001
-                            logger.warning("Could not auto-start proxy for target %s: %s", target, exc)
+                            logger.warning(
+                                "Could not auto-start proxy for target %s: %s",
+                                target,
+                                exc,
+                            )
 
         if host_port is None:
-            logger.warning("No host port found for target %s — cannot health-check", target)
+            logger.warning(
+                "No host port found for target %s — cannot health-check", target
+            )
             return False
 
         base_url = f"http://127.0.0.1:{host_port}"
@@ -1059,6 +1139,7 @@ class DockerManager:
         )
 
         with httpx.Client(timeout=2.0) as client:
+            poll_idx = 0
             while time.monotonic() < deadline:
                 if container_id:
                     try:
@@ -1066,8 +1147,13 @@ class DockerManager:
                         c.reload()
                         if c.status in ("exited", "dead"):
                             self._last_health_diagnostics["container_exited"] = True
-                            self._last_health_diagnostics["last_error"] = f"container {c.status}"
-                            logger.warning("Target container %s exited early during startup", container_id[:12])
+                            self._last_health_diagnostics["last_error"] = (
+                                f"container {c.status}"
+                            )
+                            logger.warning(
+                                "Target container %s exited early during startup",
+                                container_id[:12],
+                            )
                             return False
                     except Exception:
                         pass
@@ -1075,7 +1161,9 @@ class DockerManager:
                     try:
                         self._last_health_diagnostics["attempts"] += 1
                         response = client.get(f"{base_url}{path}")
-                        self._last_health_diagnostics["last_status_code"] = response.status_code
+                        self._last_health_diagnostics["last_status_code"] = (
+                            response.status_code
+                        )
                         if response.status_code < 400:
                             elapsed = time.perf_counter() - t0
                             logger.info(
@@ -1107,7 +1195,8 @@ class DockerManager:
                             extra={"event": "docker.health_check.probing"},
                         )
 
-                time.sleep(1)
+                time.sleep(min(1.0, 0.15 * (1.5 ** poll_idx)))
+                poll_idx += 1
 
         elapsed = time.perf_counter() - t0
         logger.warning(
@@ -1149,7 +1238,9 @@ class DockerManager:
         except docker.errors.NotFound:
             return f"Container {container_id[:12]} not found."
         except Exception as exc:  # noqa: BLE001
-            logger.error("Error retrieving logs for container %s: %s", container_id[:12], exc)
+            logger.error(
+                "Error retrieving logs for container %s: %s", container_id[:12], exc
+            )
             return f"Error retrieving logs: {exc}"
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -1192,7 +1283,7 @@ class DockerManager:
                 project_id[:8],
                 extra={"event": "docker.cleanup.succeeded"},
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.exception(
                 "Error during Docker cleanup for project %s: %s",
                 project_id[:8],
@@ -1203,18 +1294,54 @@ class DockerManager:
 
 # Import name -> PyPI distribution for packages FastAPI projects commonly use.
 _IMPORT_TO_DIST = {
-    "fastapi": "fastapi", "uvicorn": "uvicorn[standard]", "pydantic": "pydantic",
-    "pydantic_settings": "pydantic-settings", "starlette": "starlette", "sqlalchemy": "sqlalchemy",
-    "sqlmodel": "sqlmodel", "alembic": "alembic", "jose": "python-jose[cryptography]", "jwt": "PyJWT",
-    "passlib": "passlib[bcrypt]", "bcrypt": "bcrypt", "dotenv": "python-dotenv", "multipart": "python-multipart",
-    "httpx": "httpx", "requests": "requests", "aiohttp": "aiohttp", "jinja2": "jinja2", "yaml": "PyYAML",
-    "motor": "motor", "pymongo": "pymongo", "redis": "redis", "aiosqlite": "aiosqlite", "databases": "databases",
-    "asyncpg": "asyncpg", "psycopg2": "psycopg2-binary", "psycopg": "psycopg[binary]", "pymysql": "PyMySQL",
-    "slowapi": "slowapi", "email_validator": "email-validator", "orjson": "orjson", "ujson": "ujson",
-    "cryptography": "cryptography", "itsdangerous": "itsdangerous", "aiofiles": "aiofiles",
-    "beanie": "beanie", "tortoise": "tortoise-orm", "pandas": "pandas", "numpy": "numpy",
-    "faker": "faker", "montydb": "montydb", "celery": "celery", "boto3": "boto3", "openai": "openai",
-    "dateutil": "python-dateutil", "pytz": "pytz", "loguru": "loguru", "structlog": "structlog",
+    "fastapi": "fastapi",
+    "uvicorn": "uvicorn[standard]",
+    "pydantic": "pydantic",
+    "pydantic_settings": "pydantic-settings",
+    "starlette": "starlette",
+    "sqlalchemy": "sqlalchemy",
+    "sqlmodel": "sqlmodel",
+    "alembic": "alembic",
+    "jose": "python-jose[cryptography]",
+    "jwt": "PyJWT",
+    "passlib": "passlib[bcrypt]",
+    "bcrypt": "bcrypt",
+    "dotenv": "python-dotenv",
+    "multipart": "python-multipart",
+    "httpx": "httpx",
+    "requests": "requests",
+    "aiohttp": "aiohttp",
+    "jinja2": "jinja2",
+    "yaml": "PyYAML",
+    "motor": "motor",
+    "pymongo": "pymongo",
+    "redis": "redis",
+    "aiosqlite": "aiosqlite",
+    "databases": "databases",
+    "asyncpg": "asyncpg",
+    "psycopg2": "psycopg2-binary",
+    "psycopg": "psycopg[binary]",
+    "pymysql": "PyMySQL",
+    "slowapi": "slowapi",
+    "email_validator": "email-validator",
+    "orjson": "orjson",
+    "ujson": "ujson",
+    "cryptography": "cryptography",
+    "itsdangerous": "itsdangerous",
+    "aiofiles": "aiofiles",
+    "beanie": "beanie",
+    "tortoise": "tortoise-orm",
+    "pandas": "pandas",
+    "numpy": "numpy",
+    "faker": "faker",
+    "montydb": "montydb",
+    "celery": "celery",
+    "boto3": "boto3",
+    "openai": "openai",
+    "dateutil": "python-dateutil",
+    "pytz": "pytz",
+    "loguru": "loguru",
+    "structlog": "structlog",
 }
 INFERRED_REQUIREMENTS = "requirements.clairsec.txt"
 
@@ -1230,21 +1357,31 @@ def write_inferred_requirements(workspace_path: Path) -> str:
     import os
 
     found: set[str] = {"fastapi", "uvicorn[standard]"}
-    local = {p.stem for p in workspace_path.rglob("*.py")} | {p.name for p in workspace_path.iterdir() if p.is_dir()}
+    local = {p.stem for p in workspace_path.rglob("*.py")} | {
+        p.name for p in workspace_path.iterdir() if p.is_dir()
+    }
     for dirpath, dirnames, filenames in os.walk(workspace_path):
-        dirnames[:] = [d for d in dirnames if d not in {".git", "venv", ".venv", "node_modules", "__pycache__"}]
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d not in {".git", "venv", ".venv", "node_modules", "__pycache__"}
+        ]
         for f in filenames:
             if not f.endswith(".py"):
                 continue
             try:
-                tree = ast.parse(Path(dirpath, f).read_text(encoding="utf-8", errors="replace"))
+                tree = ast.parse(
+                    Path(dirpath, f).read_text(encoding="utf-8", errors="replace")
+                )
             except (SyntaxError, OSError):
                 continue
             for node in ast.walk(tree):
                 names = []
                 if isinstance(node, ast.Import):
                     names = [a.name for a in node.names]
-                elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                elif (
+                    isinstance(node, ast.ImportFrom) and node.module and node.level == 0
+                ):
                     names = [node.module]
                 for n in names:
                     top = n.split(".")[0]
@@ -1252,11 +1389,17 @@ def write_inferred_requirements(workspace_path: Path) -> str:
                         found.add(_IMPORT_TO_DIST[top])
     (workspace_path / INFERRED_REQUIREMENTS).write_text(
         "# Generated by ClairSec: this project has no dependency manifest.\n"
-        + "\n".join(sorted(found)) + "\n",
+        + "\n".join(sorted(found))
+        + "\n",
         encoding="utf-8",
     )
-    logger.info("Inferred %d dependency(ies) for %s: %s", len(found), workspace_path, sorted(found),
-                extra={"event": "dependency.file.inferred"})
+    logger.info(
+        "Inferred %d dependency(ies) for %s: %s",
+        len(found),
+        workspace_path,
+        sorted(found),
+        extra={"event": "dependency.file.inferred"},
+    )
     return INFERRED_REQUIREMENTS
 
 
@@ -1275,8 +1418,16 @@ def _detect_fastapi_attr(entry_file: Path) -> str:
         for node in tree.body:
             if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
                 fn = node.value.func
-                fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
-                if fn_name == "FastAPI" and node.targets and isinstance(node.targets[0], ast.Name):
+                fn_name = (
+                    fn.id
+                    if isinstance(fn, ast.Name)
+                    else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                )
+                if (
+                    fn_name == "FastAPI"
+                    and node.targets
+                    and isinstance(node.targets[0], ast.Name)
+                ):
                     return node.targets[0].id
     except Exception:
         pass
@@ -1299,7 +1450,14 @@ def _sanitize_requirements_txt(workspace_path: Path, dep_posix: str) -> str | No
         if not low or low.startswith("#"):
             kept.append(raw)
             continue
-        pkg_name = low.split("==")[0].split(">=")[0].split("<=")[0].split("~=")[0].split("[")[0].strip()
+        pkg_name = (
+            low.split("==")[0]
+            .split(">=")[0]
+            .split("<=")[0]
+            .split("~=")[0]
+            .split("[")[0]
+            .strip()
+        )
         if pkg_name in _WINDOWS_ONLY_PACKAGES or ":\\" in raw:
             changed = True
             continue
@@ -1362,7 +1520,9 @@ def _writable_cmd(uvicorn_args: str, extra_pythonpath: str | None = None) -> str
     therefore copies /app into the writable tmpfs at /tmp/app and runs from there, so
     relative writes land in throwaway memory and the image itself is never modified.
     """
-    py_path = f"{SANDBOX_RUN_DIR}:{extra_pythonpath}" if extra_pythonpath else SANDBOX_RUN_DIR
+    py_path = (
+        f"{SANDBOX_RUN_DIR}:{extra_pythonpath}" if extra_pythonpath else SANDBOX_RUN_DIR
+    )
     script = (
         f"mkdir -p {settings.docker_sqlite_data_dir} {SANDBOX_RUN_DIR} && "
         f"cp -a /app/. {SANDBOX_RUN_DIR}/ && cd {SANDBOX_RUN_DIR} && "

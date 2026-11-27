@@ -4,11 +4,13 @@ Reusable async isolation steps runner (A2, RULES §5a).
 All blocking DockerManager and WorkspaceManager calls are executed off the event
 loop in worker threads via anyio.to_thread.run_sync.
 """
+
 from __future__ import annotations
 
 import logging
 import time
-from typing import Awaitable, Callable
+from collections.abc import Awaitable, Callable
+
 import anyio
 
 from app.core.logging import set_log_context
@@ -50,6 +52,9 @@ async def execute_isolation_steps(
     validate_project_id(project_id)
     set_log_context(project_id=project_id, stage="isolation")
     start_time = time.monotonic()
+    stage_durations: dict[str, float] = {}
+    _stage_t0 = start_time
+    _cur_stage: str | None = None
     logger.info(
         "Starting isolation steps for project %s",
         project_id[:8],
@@ -76,6 +81,12 @@ async def execute_isolation_steps(
     image_tag: str | None = None
 
     async def _transition(stage_name: str) -> None:
+        nonlocal _stage_t0, _cur_stage
+        now = time.monotonic()
+        if _cur_stage is not None:
+            stage_durations[_cur_stage] = round(now - _stage_t0, 3)
+        _cur_stage = stage_name
+        _stage_t0 = now
         set_log_context(stage=stage_name)
         if on_stage_fn:
             await on_stage_fn(stage_name)
@@ -95,7 +106,9 @@ async def execute_isolation_steps(
                 project_id[:8],
                 extra={"event": "workspace.cleanup.re_isolation"},
             )
-            await anyio.to_thread.run_sync(workspace_manager.cleanup_workspace, project_id)
+            await anyio.to_thread.run_sync(
+                workspace_manager.cleanup_workspace, project_id
+            )
 
         workspace_path = await anyio.to_thread.run_sync(
             workspace_manager.create_scan_workspace, project_id, record.source_path
@@ -196,22 +209,24 @@ async def execute_isolation_steps(
 
         elapsed = time.monotonic() - start_time
         logger.info(
-            "Project %s isolation complete in %.2fs. Container: %s, Proxy port: %s",
+            "Project %s isolation complete in %.2fs (stages=%s). Container: %s, Proxy port: %s",
             project_id[:8],
             elapsed,
+            stage_durations,
             container_name,
             proxy_port,
             extra={
                 "event": "pipeline.stage.succeeded",
                 "stage": "isolation",
                 "elapsed_sec": round(elapsed, 3),
+                "stage_durations": stage_durations,
                 "container_name": container_name,
                 "proxy_port": proxy_port,
             },
         )
         return record
 
-    except (IsolationError, Exception) as exc:  # noqa: BLE001
+    except (IsolationError, Exception) as exc:
         elapsed = time.monotonic() - start_time
         error_msg = str(exc)
         logger.error(
@@ -240,10 +255,15 @@ async def execute_isolation_steps(
                         "Captured target container logs before cleanup for %s:\n%s",
                         container_id[:12],
                         target_logs[-2000:],
-                        extra={"event": "docker.target.logs", "container_id": container_id[:12]},
+                        extra={
+                            "event": "docker.target.logs",
+                            "container_id": container_id[:12],
+                        },
                     )
             except Exception as log_err:
-                logger.warning("Could not retrieve target logs before cleanup: %s", log_err)
+                logger.warning(
+                    "Could not retrieve target logs before cleanup: %s", log_err
+                )
         if record and record.proxy_container_id:
             try:
                 proxy_logs = await anyio.to_thread.run_sync(
@@ -254,13 +274,22 @@ async def execute_isolation_steps(
                         "Captured proxy container logs before cleanup for %s:\n%s",
                         record.proxy_container_id[:12],
                         proxy_logs[-2000:],
-                        extra={"event": "docker.proxy.logs", "container_id": record.proxy_container_id[:12]},
+                        extra={
+                            "event": "docker.proxy.logs",
+                            "container_id": record.proxy_container_id[:12],
+                        },
                     )
             except Exception as log_err:
-                logger.warning("Could not retrieve proxy logs before cleanup: %s", log_err)
+                logger.warning(
+                    "Could not retrieve proxy logs before cleanup: %s", log_err
+                )
 
         full_error_msg = error_msg
-        if target_logs and target_logs.strip() and not target_logs.startswith("Container "):
+        if (
+            target_logs
+            and target_logs.strip()
+            and not target_logs.startswith("Container ")
+        ):
             tail = "\n".join(target_logs.strip().splitlines()[-30:])
             full_error_msg = f"{error_msg}\n\nTarget container logs:\n{tail}"
         elif proxy_logs and "bad gateway" in error_msg.lower():
@@ -269,7 +298,11 @@ async def execute_isolation_steps(
 
         proj_env = getattr(record, "env_vars", None) or {}
         full_error_msg = redact_project_env_values(full_error_msg, proj_env)
-        diag = docker_manager.get_last_health_diagnostics() if hasattr(docker_manager, "get_last_health_diagnostics") else {}
+        diag = (
+            docker_manager.get_last_health_diagnostics()
+            if hasattr(docker_manager, "get_last_health_diagnostics")
+            else {}
+        )
         failure_class, last_exc_line, fix_hint = classify_isolation_failure(
             error_msg,
             target_logs,
@@ -277,7 +310,10 @@ async def execute_isolation_steps(
         )
         detected_suggestions = detect_env_vars_from_logs(target_logs)
         if detected_suggestions and record is not None:
-            existing_names = {s.get("name") for s in (getattr(record, "suggested_env_vars", None) or [])}
+            existing_names = {
+                s.get("name")
+                for s in (getattr(record, "suggested_env_vars", None) or [])
+            }
             merged = list(getattr(record, "suggested_env_vars", None) or [])
             for item in detected_suggestions:
                 if item["name"] not in existing_names:
@@ -290,7 +326,7 @@ async def execute_isolation_steps(
             await anyio.to_thread.run_sync(
                 docker_manager.cleanup_all, project_id, container_id
             )
-        except Exception as cleanup_exc:  # noqa: BLE001
+        except Exception as cleanup_exc:
             logger.error(
                 "Cleanup also failed for project %s: %s",
                 project_id[:8],
@@ -302,7 +338,7 @@ async def execute_isolation_steps(
             await anyio.to_thread.run_sync(
                 workspace_manager.cleanup_workspace, project_id
             )
-        except Exception as cleanup_exc:  # noqa: BLE001
+        except Exception as cleanup_exc:
             logger.error(
                 "Workspace cleanup failed for project %s: %s",
                 project_id[:8],
@@ -315,7 +351,11 @@ async def execute_isolation_steps(
             record.isolation_status = IsolationStatus.IMPORT_FAILED
             record.isolation_error = full_error_msg[:2000]
             record.isolation_failure_class = failure_class
-            record.isolation_fix_hint = f"{fix_hint} (Last error: {last_exc_line})" if last_exc_line else fix_hint
+            record.isolation_fix_hint = (
+                f"{fix_hint} (Last error: {last_exc_line})"
+                if last_exc_line
+                else fix_hint
+            )
             record.container_id = None
             record.container_name = None
             record.proxy_container_id = None

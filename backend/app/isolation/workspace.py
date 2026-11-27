@@ -200,6 +200,10 @@ class WorkspaceManager:
                 src=source,
                 dst=dest,
                 symlinks=False,        # don't follow symlinks — treat source as untrusted
+                ignore=shutil.ignore_patterns(
+                    ".git", "node_modules", "__pycache__", ".venv", "venv",
+                    ".mypy_cache", ".pytest_cache", ".ruff_cache",
+                ),
                 ignore_dangling_symlinks=True,
                 dirs_exist_ok=False,
             )
