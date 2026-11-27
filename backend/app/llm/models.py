@@ -8,6 +8,8 @@ from enum import Enum
 from typing import Any, Type
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.config import settings
+
 
 class TrustLevel(str, Enum):
     """Trust levels enforced by the type system (LLM.md §6)."""
@@ -51,11 +53,11 @@ class TokenUsage(BaseModel):
 
 
 class CallBudget(BaseModel):
-    """Per-call resource and retry bounds (LLM.md §7)."""
-    max_attempts: int = 3
-    timeout_s: int = 120
-    max_input_tokens: int = 100_000
-    max_output_tokens: int = 8_000
+    """Per-call resource and retry bounds (LLM.md §7), defaulting from Settings."""
+    max_attempts: int = Field(default_factory=lambda: settings.llm_max_attempts)
+    timeout_s: int = Field(default_factory=lambda: settings.llm_timeout_s)
+    max_input_tokens: int = Field(default_factory=lambda: settings.llm_max_input_tokens)
+    max_output_tokens: int = Field(default_factory=lambda: settings.llm_max_output_tokens)
 
 
 class Message(BaseModel):

@@ -41,6 +41,21 @@ class Settings(BaseSettings):
     ollama_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "llama3.2"
 
+    # -------------------------------------------------------------------------
+    # Resource budgets (SECURITY.md §10, LLM.md §7)
+    # -------------------------------------------------------------------------
+    # Maximum attack HTTP requests per scan (health/baseline/replay excluded).
+    scan_max_attack_requests: int = 100
+    # Rate limit for attack HTTP traffic (requests/second).
+    scan_rate_limit_rps: float = 20.0
+    # Maximum wall-clock duration for a single scan pipeline (seconds).
+    scan_max_duration_s: int = 900
+    # Per-call LLM retry, timeout, and token bounds.
+    llm_max_attempts: int = 3
+    llm_timeout_s: int = 120
+    llm_max_input_tokens: int = 100_000
+    llm_max_output_tokens: int = 8_000
+
     # Docker resource limits for the target container.
     # Assumption: 256 MB RAM and 0.5 CPU are reasonable defaults for a lightweight
     # FastAPI app in a security-testing context. Users running large apps can override.

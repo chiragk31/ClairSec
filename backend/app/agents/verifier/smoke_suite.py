@@ -85,7 +85,7 @@ async def _observe(base_url: str, cases: list[SmokeCase]) -> dict[str, int | Non
     async with ScopeLockedHttpClient(base_url=base_url) as client:
         for case in cases:
             try:
-                resp = await client.request(method="GET", url=case.path)
+                resp = await client.request(method="GET", url=case.path, is_attack=False)
                 statuses[case.id] = resp.status_code
             except Exception as exc:  # noqa: BLE001 - a dead target is data, not a crash
                 logger.debug("Smoke case %s failed: %s", case.id, exc)
@@ -97,7 +97,7 @@ async def record_baseline(base_url: str) -> SmokeBaseline | None:
     """Fetch /openapi.json from the ORIGINAL target and record every case's status."""
     try:
         async with ScopeLockedHttpClient(base_url=base_url) as client:
-            resp = await client.request(method="GET", url="/openapi.json")
+            resp = await client.request(method="GET", url="/openapi.json", is_attack=False)
             if resp.status_code != 200:
                 return None
             spec = resp.json()

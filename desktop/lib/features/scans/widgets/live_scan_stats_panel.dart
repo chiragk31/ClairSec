@@ -73,31 +73,31 @@ class LiveScanStatsPanel extends StatelessWidget {
               ],
             ),
             const SizedBox(height: ClairSpacing.xs),
-            Row(
+            Wrap(
+              spacing: ClairSpacing.md,
+              runSpacing: ClairSpacing.xs,
               children: [
+                if (budget!['attack_requests'] != null)
+                  Text(
+                    'Attack Requests: ${budget!['attack_requests']}',
+                    style: TextStyle(fontSize: ClairTypography.caption, color: tokens.textMuted),
+                  ),
                 if (budget!['elapsed_s'] != null)
-                  Padding(
-                    padding: const EdgeInsets.only(right: ClairSpacing.md),
-                    child: Text(
-                      'Elapsed: ${budget!['elapsed_s']}s',
-                      style: TextStyle(fontSize: ClairTypography.caption, color: tokens.textMuted),
-                    ),
+                  Text(
+                    budget!['elapsed_limit_s'] != null
+                        ? 'Elapsed: ${budget!['elapsed_s']}s / ${budget!['elapsed_limit_s']}s'
+                        : 'Elapsed: ${budget!['elapsed_s']}s',
+                    style: TextStyle(fontSize: ClairTypography.caption, color: tokens.textMuted),
                   ),
                 if (budget!['tokens_in'] != null)
-                  Padding(
-                    padding: const EdgeInsets.only(right: ClairSpacing.md),
-                    child: Text(
-                      'Tokens In: ${budget!['tokens_in']}',
-                      style: TextStyle(fontSize: ClairTypography.caption, color: tokens.textMuted),
-                    ),
+                  Text(
+                    'Tokens In: ${budget!['tokens_in']}',
+                    style: TextStyle(fontSize: ClairTypography.caption, color: tokens.textMuted),
                   ),
                 if (budget!['tokens_out'] != null)
-                  Padding(
-                    padding: const EdgeInsets.only(right: ClairSpacing.md),
-                    child: Text(
-                      'Tokens Out: ${budget!['tokens_out']}',
-                      style: TextStyle(fontSize: ClairTypography.caption, color: tokens.textMuted),
-                    ),
+                  Text(
+                    'Tokens Out: ${budget!['tokens_out']}',
+                    style: TextStyle(fontSize: ClairTypography.caption, color: tokens.textMuted),
                   ),
               ],
             ),

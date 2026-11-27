@@ -18,6 +18,8 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from app.core.config import settings
+
 
 class OffTargetRequestBlockedError(PermissionError):
     """Raised when an HTTP request attempts to reach a host/port outside the locked target (THREAT_MODEL T9)."""
@@ -55,8 +57,8 @@ class ScopeLockedHttpClient:
         self,
         base_url: str,
         *,
-        rate_limit_rps: float = 20.0,
-        max_requests: int = 100,
+        rate_limit_rps: float | None = None,
+        max_requests: int | None = None,
         timeout_seconds: float = 10.0,
     ):
         self._raw_base_url = base_url.rstrip("/")
@@ -68,12 +70,14 @@ class ScopeLockedHttpClient:
         self._target_hostname = parsed.hostname
         self._target_port = parsed.port or (80 if self._target_scheme == "http" else 443)
 
-        self._rate_limit_rps = max(0.1, rate_limit_rps)
+        rps = rate_limit_rps if rate_limit_rps is not None else settings.scan_rate_limit_rps
+        self._rate_limit_rps = max(0.1, rps)
         self._min_interval = 1.0 / self._rate_limit_rps
-        self._max_requests = max_requests
+        self._max_requests = max_requests if max_requests is not None else settings.scan_max_attack_requests
         self._timeout = timeout_seconds
 
         self._request_count = 0
+        self._attack_request_count = 0
         self._last_request_time = 0.0
         self._lock = asyncio.Lock()
         self._client: httpx.AsyncClient | None = None
@@ -85,6 +89,10 @@ class ScopeLockedHttpClient:
     @property
     def request_count(self) -> int:
         return self._request_count
+
+    @property
+    def attack_request_count(self) -> int:
+        return self._attack_request_count
 
     @property
     def max_requests(self) -> int:
@@ -144,9 +152,11 @@ class ScopeLockedHttpClient:
         data: Any = None,
         params: dict[str, Any] | None = None,
         max_redirects: int = 5,
+        is_attack: bool = True,
     ) -> httpx.Response:
         """
         Execute an HTTP request within target scope with non-destructive policy and redirect checks.
+        Only requests with is_attack=True count against the scan's attack request ceiling.
         """
         norm_method = method.upper()
 
@@ -159,8 +169,8 @@ class ScopeLockedHttpClient:
                 "HTTP DELETE is prohibited by ClairSec non-destructive testing policy."
             )
 
-        # Request ceiling check (SECURITY.md §6)
-        if self._request_count >= self._max_requests:
+        # Request ceiling check (SECURITY.md §6) — only attack requests count against ceiling
+        if is_attack and self._attack_request_count >= self._max_requests:
             raise RequestCeilingExceededError(
                 f"Request ceiling of {self._max_requests} requests reached for this scan."
             )
@@ -169,6 +179,9 @@ class ScopeLockedHttpClient:
 
         if not self._client:
             self._client = httpx.AsyncClient(timeout=self._timeout, follow_redirects=False)
+
+        if is_attack:
+            self._attack_request_count += 1
 
         current_url = resolved_url
         redirect_count = 0

@@ -432,7 +432,13 @@ class ScanService:
 
             test_case_repo = TestCaseRepository(self._db)
             token = task_registry.get_cancellation_token(scan.id)
-            attacker = AttackerAgent(test_case_repo=test_case_repo, llm_provider=llm, emitter=event_bus.emit)
+            attacker = AttackerAgent(
+                test_case_repo=test_case_repo,
+                llm_provider=llm,
+                rate_limit_rps=settings.scan_rate_limit_rps,
+                max_requests=settings.scan_max_attack_requests,
+                emitter=event_bus.emit,
+            )
             attacker_res = await attacker.run_scan(
                 context=context,
                 target_handle=target_handle,
@@ -748,15 +754,22 @@ class ScanService:
             total_elapsed = time.monotonic() - pipeline_start_time
 
             # Emit budget and completion events
+            req_used = attacker_res.counters.get("requests_sent", executed_count)
+            req_limit = settings.scan_max_attack_requests
             await event_bus.emit(
                 scan.id,
                 "system",
                 "budget",
                 "Resource budget summary",
                 budget={
+                    "attack_requests": f"{req_used} / {req_limit}",
+                    "attack_requests_used": req_used,
+                    "attack_requests_limit": req_limit,
                     "tests_executed": executed_count,
+                    "tests_skipped_budget": skipped_budget_count,
                     "fixes_verified": ver_summary.fixed_count,
                     "elapsed_s": round(total_elapsed, 2),
+                    "elapsed_limit_s": settings.scan_max_duration_s,
                 },
             )
             await event_bus.emit(scan.id, "system", "stage_finished", "Scan Completed", f"Scan finished in {total_elapsed:.1f}s")

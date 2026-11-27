@@ -144,7 +144,7 @@ class BuilderAgent:
                 summary_text += f"\nCode:\n{snippet}"
             route_summaries.append(summary_text)
 
-        raw_routes_text = "\n\n".join(route_summaries)
+        raw_routes_text = "\n\n".join(route_summaries)[:60000]
 
         # Pre-flight redaction (C5.2, C5.4)
         scrubbed_content = redact_secrets(raw_routes_text)
