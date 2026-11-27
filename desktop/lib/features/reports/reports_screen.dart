@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/theme/tokens.dart';
+import '../../core/utils/date_formatters.dart';
 import '../../models/scan_summary.dart';
 import '../../providers/scans_provider.dart';
 import '../../services/reports_service.dart';
@@ -151,6 +152,16 @@ class _ScanReportCardState extends ConsumerState<_ScanReportCard> {
               ),
             ],
           ),
+          const SizedBox(height: ClairSpacing.xs),
+          Builder(builder: (context) {
+            final dur = ClairDateFormat.durationBetween(
+                widget.scan.startedAt, widget.scan.endedAt);
+            final ts = ClairDateFormat.timestampWithRelative(widget.scan.createdAt);
+            return Text(
+              dur != null ? 'Scan: $ts · Duration $dur' : 'Scan: $ts',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(color: tokens.textMuted),
+            );
+          }),
           const SizedBox(height: ClairSpacing.md),
           Wrap(
             spacing: ClairSpacing.sm,
@@ -166,7 +177,20 @@ class _ScanReportCardState extends ConsumerState<_ScanReportCard> {
               OutlinedButton.icon(
                 onPressed: _compare,
                 icon: const Icon(Icons.compare_arrows, size: 16),
-                label: const Text('Compare with previous scan'),
+                label: Builder(builder: (context) {
+                  final sameProject = ref
+                      .watch(scanListProvider)
+                      .where((s) =>
+                          s.projectId == widget.scan.projectId &&
+                          s.id != widget.scan.id)
+                      .toList();
+                  if (sameProject.isEmpty) {
+                    return const Text('Compare with previous scan');
+                  }
+                  return Text(
+                    'Compare with ${ClairDateFormat.localDateTime(sameProject.first.createdAt)}',
+                  );
+                }),
               ),
             ],
           ),
@@ -176,7 +200,17 @@ class _ScanReportCardState extends ConsumerState<_ScanReportCard> {
           ],
           if (latest != null) ...[
             const SizedBox(height: ClairSpacing.lg),
-            Text('Executive preview', style: TextStyle(fontWeight: FontWeight.w600, color: tokens.textSecondary)),
+            Wrap(
+              spacing: ClairSpacing.sm,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text('Executive preview', style: TextStyle(fontWeight: FontWeight.w600, color: tokens.textSecondary)),
+                Text(
+                  'Generated ${ClairDateFormat.timestampWithRelative(latest.createdAt)}',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(color: tokens.textMuted),
+                ),
+              ],
+            ),
             const SizedBox(height: ClairSpacing.xs),
             for (final line in latest.summary)
               Padding(

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme/tokens.dart';
+import '../../core/utils/date_formatters.dart';
 import '../../models/project.dart';
 import '../../providers/findings_provider.dart';
 import '../../providers/projects_provider.dart';
@@ -204,6 +205,13 @@ class _ProjectCard extends ConsumerWidget {
             style: Theme.of(context).textTheme.bodySmall?.copyWith(
               color: tokens.textSecondary,
               fontFamily: 'JetBrainsMono',
+            ),
+          ),
+          const SizedBox(height: ClairSpacing.xs),
+          Text(
+            'Created ${ClairDateFormat.timestampWithRelative(project.createdAt)}',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: tokens.textMuted,
             ),
           ),
           const SizedBox(height: ClairSpacing.lg),

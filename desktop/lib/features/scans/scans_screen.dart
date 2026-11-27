@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/theme/tokens.dart';
+import '../../core/utils/date_formatters.dart';
 import '../../models/scan_summary.dart';
 import '../../providers/scans_provider.dart';
 import '../shared/page_header.dart';
@@ -147,6 +148,18 @@ class _ScanCard extends StatelessWidget {
                     style: AppTheme.monoStyle(
                         fontSize: ClairTypography.caption, color: tokens.textMuted),
                   ),
+                  const SizedBox(height: ClairSpacing.xxs),
+                  Builder(builder: (context) {
+                    final dur = ClairDateFormat.durationBetween(
+                        scan.startedAt, scan.endedAt);
+                    final ts = ClairDateFormat.timestampWithRelative(scan.createdAt);
+                    return Text(
+                      dur != null ? '$ts · Duration $dur' : ts,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: tokens.textMuted,
+                          ),
+                    );
+                  }),
                 ],
               ),
             ),

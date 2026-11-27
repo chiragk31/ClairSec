@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../core/theme/theme_provider.dart';
 import '../../core/theme/tokens.dart';
+import '../../core/utils/date_formatters.dart';
 import '../../models/finding.dart';
 import '../../models/scan_detail.dart';
 import '../../providers/event_stream_provider.dart';
@@ -55,25 +56,34 @@ class ScanDetailScreen extends ConsumerWidget {
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          PageHeader(
-            title: 'Scan',
-            subtitle: scanId,
-            actions: [
-              if (ref.watch(scanProvider(scanId)).asData?.value case final summary?)
-                Padding(
-                  padding: const EdgeInsets.only(right: ClairSpacing.sm),
-                  child: ModeBadge(
-                    modeId: summary.mode,
-                    label: _modeLabels[summary.mode] ?? summary.mode.toUpperCase(),
+          Builder(builder: (context) {
+            final summary = ref.watch(scanProvider(scanId)).asData?.value;
+            final dur = summary != null
+                ? ClairDateFormat.durationBetween(summary.startedAt, summary.endedAt)
+                : null;
+            final subtitle = summary != null
+                ? '$scanId · ${ClairDateFormat.timestampWithRelative(summary.createdAt)}${dur != null ? ' · Duration $dur' : ''}'
+                : scanId;
+            return PageHeader(
+              title: 'Scan',
+              subtitle: subtitle,
+              actions: [
+                if (summary != null)
+                  Padding(
+                    padding: const EdgeInsets.only(right: ClairSpacing.sm),
+                    child: ModeBadge(
+                      modeId: summary.mode,
+                      label: _modeLabels[summary.mode] ?? summary.mode.toUpperCase(),
+                    ),
                   ),
+                IconButton(
+                  onPressed: () => _refresh(ref),
+                  icon: const Icon(Icons.refresh, size: 19),
+                  tooltip: 'Refresh',
                 ),
-              IconButton(
-                onPressed: () => _refresh(ref),
-                icon: const Icon(Icons.refresh, size: 19),
-                tooltip: 'Refresh',
-              ),
-            ],
-          ),
+              ],
+            );
+          }),
           Expanded(
             child: state == null
                 ? const Padding(

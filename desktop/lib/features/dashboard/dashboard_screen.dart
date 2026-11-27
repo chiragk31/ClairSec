@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../core/theme/tokens.dart';
+import '../../core/utils/date_formatters.dart';
 import '../../models/finding.dart';
 import '../../models/scan_summary.dart';
 import '../../providers/projects_provider.dart';
@@ -197,7 +198,24 @@ class _ScanRow extends StatelessWidget {
             Icon(Icons.circle, size: 8, color: stateColor),
             const SizedBox(width: ClairSpacing.md - 2),
             Expanded(
-              child: Text(scan.projectName, style: Theme.of(context).textTheme.bodyLarge),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(scan.projectName, style: Theme.of(context).textTheme.bodyLarge),
+                  const SizedBox(height: ClairSpacing.xxs),
+                  Builder(builder: (context) {
+                    final dur = ClairDateFormat.durationBetween(
+                        scan.startedAt, scan.endedAt);
+                    final ts = ClairDateFormat.timestampWithRelative(scan.createdAt);
+                    return Text(
+                      dur != null ? '$ts · $dur' : ts,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: tokens.textMuted,
+                          ),
+                    );
+                  }),
+                ],
+              ),
             ),
             Text(
               scan.state.label,
