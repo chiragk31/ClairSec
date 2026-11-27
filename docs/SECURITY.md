@@ -42,6 +42,44 @@ If a project requires credentials:
 - avoid persisting secrets unnecessarily
 - redact secrets from logs and reports
 
+## 3a. LLM provider API keys
+
+Users pick an AI provider and enter its API key in Settings. The platform treats that key as
+the most sensitive value it stores.
+
+- **Where it lives.** `~/.clairsec/llm_config.json` (`settings.llm_config_path`): selected
+  provider, per-provider model and base URL, fallback chain, remote opt-in, and the keys, in
+  plain JSON. The file is created owner-only (mode 0600 on POSIX) and replaced atomically
+  (temp file in the same directory, fsync, `os.replace`), so a crash never leaves a
+  half-written or world-readable file.
+- **Environment wins.** `LLM_API_KEY` / `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`,
+  `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`,
+  `MISTRAL_API_KEY`, `TOGETHER_API_KEY`, `XAI_API_KEY` take precedence over a saved key.
+  The UI reports the source (`env` / `saved`) and never the value.
+- **Never returned.** No GET or error body contains a key; the API exposes only `key_set` and a
+  masked last-four hint. Validation errors on `/api/system/llm/*` do not echo submitted values.
+  Keys are not logged, not placed in events, reports, prompts or LLM context, and not in
+  provider error messages (the configured key is scrubbed from upstream error bodies).
+- **Runtime scrubber.** Every stored, env or supplied key is registered with the redactor
+  (`register_secret`) and replaced by `<redacted:llm_key>` wherever `redact_secrets()` runs,
+  in addition to the pattern rules in C5.2.
+- **Remote opt-in.** Anything except Ollama and the offline demo sends redacted project code
+  and findings to a third party. `build_provider` itself refuses a remote provider unless the
+  user ticked the opt-in (in-app confirmation dialog); scans skip it with a visible warning
+  event and the scan mode badge reflects what actually answered (any mock answer is shown as
+  offline AI, never live).
+- **Test connection / Fetch models** send only a fixed harmless prompt or a model-list GET,
+  never project data, and need no opt-in.
+- **Base URL.** http/https only, no embedded credentials, query or fragment. Plain `http://`
+  to a non-local host is accepted but returns a warning (key and data would be unencrypted).
+
+Residual risk: the key is stored unencrypted at rest. On Windows `os.chmod` is a no-op and
+the owner-only ACL is applied best-effort through pywin32 (the same mechanism as the auth
+token, C7.2); without pywin32 the file inherits the user profile's default ACL. Any process
+running as the same OS user, and anyone with a backup of the profile, can read the key. An
+OS keychain would remove this and is not implemented. Keys sent over a custom `http://`
+endpoint are exposed to that network path.
+
 ## 4. Docker lifecycle
 
 A scan should conceptually follow:

@@ -7,10 +7,13 @@ import shutil
 import subprocess
 
 import anyio
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 import httpx
+from pydantic import BaseModel, ConfigDict
 
 from app.core.config import settings
+from app.llm import diagnostics, user_config
+from app.llm.catalog import CATALOG, get_spec
 from app.database.client import get_database
 from app.isolation.docker_manager import DockerManager
 
@@ -137,19 +140,95 @@ async def get_system_mode() -> dict:
     except Exception:  # noqa: BLE001
         docker_ready = False
 
-    key_configured = bool(
-        settings.llm_api_key
-        and settings.llm_api_key.strip()
-        and settings.llm_api_key != "test-mock-key"
-    )
-    ollama_report = await _check_ollama(settings.ollama_url)
+    ollama_cfg = user_config.resolve("ollama")
+    ollama_report = await _check_ollama(ollama_cfg.base_url, ollama_cfg.model)
 
     return _resolve_experience_mode(
         docker_ready=docker_ready,
-        key_configured=key_configured,
+        key_configured=_remote_ready(),
         ollama_ready=bool(ollama_report.get("model_ready")),
         provider=settings.llm_provider,
     )
+
+
+def _active() -> user_config.ResolvedProvider:
+    return user_config.resolve(settings.llm_provider if get_spec(settings.llm_provider) else "mock")
+
+
+def _remote_ready() -> bool:
+    """A remote provider is selected, fully configured, and the user opted in to using it."""
+    r = _active()
+    return bool(r.remote and user_config.is_ready(r) and user_config.remote_opted_in())
+
+
+async def build_llm_report(ollama_report: dict) -> dict:
+    """
+    LLM section of /system/preflight, built from the same resolution code scans and the
+    Settings endpoints use. `configured` = usable settings exist. `reachable` = a real, short,
+    cached (30 s) probe; None means not probed (e.g. a remote provider without opt-in).
+    Only booleans and a masked hint are reported, never a key.
+    """
+    r = _active()
+    opted_in = user_config.remote_opted_in()
+
+    if r.kind == "mock":
+        active_reach: dict = {"reachable": True, "error_class": None}
+    elif r.kind == "ollama":
+        active_reach = {"reachable": bool(ollama_report.get("reachable")), "error_class": None}
+    elif not user_config.is_ready(r) or not opted_in:
+        active_reach = {"reachable": None, "error_class": None}
+    else:
+        active_reach = await diagnostics.probe_reachability(r)
+
+    active = {
+        "provider": r.id,
+        "label": r.label,
+        "kind": r.kind,
+        "model": r.model,
+        "base_url": r.base_url if r.kind != "mock" else "",
+        "key_set": r.key_set,
+        "key_hint": user_config.key_hint(r.api_key) if r.key_set else "",
+        "key_source": r.key_source,
+        "key_required": r.key_required,
+        "remote": r.remote,
+        "opted_in": opted_in,
+        "configured": user_config.is_ready(r),
+        **active_reach,
+    }
+
+    providers: dict[str, dict] = {}
+    for pid, spec in CATALOG.items():
+        res = user_config.resolve(pid)
+        entry: dict = {
+            "configured": True if spec.kind == "ollama" else user_config.is_ready(res),
+            "key_set": res.key_set,
+            "active": r.id == pid,
+            "opted_in": opted_in if spec.remote else None,
+        }
+        if pid == r.id:
+            entry["reachable"] = active_reach["reachable"]
+        elif spec.kind == "mock":
+            entry["reachable"] = True
+        elif spec.kind == "ollama":
+            entry["reachable"] = bool(ollama_report.get("reachable"))
+        else:
+            entry["reachable"] = None  # not probed: only the active provider is contacted
+        if spec.kind == "ollama":
+            entry["model_ready"] = bool(ollama_report.get("model_ready"))
+        providers[pid] = entry
+    providers["mock"]["active"] = settings.llm_provider in ("mock", "replay")
+
+    return {
+        "provider": settings.llm_provider,
+        "model": r.model,
+        "key_configured": r.key_set,
+        "remote_ready": bool(r.remote and user_config.is_ready(r) and opted_in),
+        "fallback_chain": user_config.fallback_chain(),
+        "deepseek_opt_in": opted_in,
+        "remote_opt_in": opted_in,
+        "active": active,
+        "providers": providers,
+    }
 
 
 @router.get("/system/preflight")
@@ -177,50 +256,13 @@ async def preflight() -> dict:
     except Exception as exc:  # noqa: BLE001 — preflight never fails; problems are data
         docker_report = {"daemon_reachable": False, "ready": False, "hint": str(exc)}
 
-    # LLM configuration (boolean flag only — NEVER the key itself)
-    key_configured = bool(
-        settings.llm_api_key
-        and settings.llm_api_key.strip()
-        and settings.llm_api_key != "test-mock-key"
-    )
-    deepseek_key_configured = bool(
-        (settings.deepseek_api_key and settings.deepseek_api_key.strip())
-        or os.environ.get("DEEPSEEK_API_KEY", "").strip()
-    )
-
     # Ollama reachability & model tag
-    ollama_report = await _check_ollama(settings.ollama_url)
+    ollama_cfg = user_config.resolve("ollama")
+    ollama_report = await _check_ollama(ollama_cfg.base_url, ollama_cfg.model)
 
-    llm_report = {
-        "provider": settings.llm_provider,
-        "key_configured": key_configured,
-        "fallback_chain": [p.strip() for p in settings.llm_fallback_chain.split(",") if p.strip()],
-        "deepseek_opt_in": settings.deepseek_opt_in,
-        "providers": {
-            "ollama": {
-                "configured": True,
-                "reachable": bool(ollama_report.get("reachable")),
-                "model_ready": bool(ollama_report.get("model_ready")),
-                "active": settings.llm_provider == "ollama",
-            },
-            "deepseek": {
-                "configured": deepseek_key_configured,
-                "reachable": deepseek_key_configured and settings.deepseek_opt_in,
-                "opted_in": settings.deepseek_opt_in,
-                "active": settings.llm_provider == "deepseek",
-            },
-            "anthropic": {
-                "configured": key_configured,
-                "reachable": key_configured,
-                "active": settings.llm_provider == "anthropic",
-            },
-            "mock": {
-                "configured": True,
-                "reachable": True,
-                "active": settings.llm_provider in ("mock", "replay"),
-            },
-        },
-    }
+    # LLM configuration: booleans and masked hints only, NEVER a key.
+    llm_report = await build_llm_report(ollama_report)
+    key_configured = bool(llm_report["remote_ready"])
 
     # Git availability and version
     git_report = await anyio.to_thread.run_sync(_check_git_sync)
@@ -256,20 +298,147 @@ async def get_mode() -> dict:
     return await get_system_mode()
 
 
-@router.put("/system/llm")
-async def update_llm_settings(body: dict) -> dict:
-    """Update runtime LLM provider, fallback chain, and DeepSeek opt-in."""
-    if "llm_provider" in body and isinstance(body["llm_provider"], str):
-        p = body["llm_provider"].strip().lower()
-        if p in ("mock", "replay", "ollama", "deepseek", "anthropic"):
-            settings.llm_provider = p
-    if "deepseek_opt_in" in body:
-        settings.deepseek_opt_in = bool(body["deepseek_opt_in"])
-    if "llm_fallback_chain" in body and isinstance(body["llm_fallback_chain"], str):
-        settings.llm_fallback_chain = body["llm_fallback_chain"]
+
+
+# -- AI provider configuration (Settings) ------------------------------------
+
+
+class LLMConfigUpdate(BaseModel):
+    """PUT /system/llm/config. api_key is typed loosely so validation errors never echo it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str
+    model: str | None = None
+    base_url: str | None = None
+    api_key: object | None = None  # "" or null keeps the saved key
+    clear_key: bool = False
+    fallback_chain: list[str] | None = None
+    remote_opt_in: bool | None = None
+
+    def __repr_args__(self):  # never show the key in reprs or logs
+        return [(k, v) for k, v in super().__repr_args__() if k != "api_key"]
+
+
+class LLMProbeRequest(BaseModel):
+    """POST /system/llm/models and /system/llm/test. Unsaved values override saved ones."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str | None = None
+    model: str | None = None
+    base_url: str | None = None
+    api_key: object | None = None
+
+    def __repr_args__(self):
+        return [(k, v) for k, v in super().__repr_args__() if k != "api_key"]
+
+
+class LegacyLLMUpdate(BaseModel):
+    """Deprecated PUT /system/llm body; an alias of PUT /system/llm/config."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    llm_provider: str | None = None
+    deepseek_opt_in: bool | None = None
+    llm_fallback_chain: str | None = None
+
+
+def _config_error(exc: user_config.ConfigError) -> HTTPException:
+    return HTTPException(status_code=422, detail={"field": exc.field, "message": exc.message})
+
+
+def _overrides(body: LLMProbeRequest) -> tuple[str, dict[str, str]]:
+    pid = (body.provider or settings.llm_provider or "mock").strip().lower()
+    if pid not in CATALOG:
+        raise user_config.ConfigError("provider", "Unknown provider id.")
+    ov: dict[str, str] = {}
+    if body.model:
+        ov["model"] = user_config.validate_model(body.model)
+    if body.base_url:
+        if CATALOG[pid].kind in ("mock", "anthropic"):
+            raise user_config.ConfigError("base_url", f"{CATALOG[pid].label} does not use a custom base URL.")
+        ov["base_url"], _ = user_config.validate_base_url(body.base_url)
+    if body.api_key not in (None, ""):
+        if not isinstance(body.api_key, str):
+            raise user_config.ConfigError("api_key", "API key must be a string.")
+        ov["api_key"] = user_config.validate_key(body.api_key)
+    return pid, ov
+
+
+@router.get("/system/llm/config")
+async def get_llm_config() -> dict:
+    """Catalog plus the current selection. Keys are never returned: only key_set and a masked hint."""
+    return user_config.public_config()
+
+
+@router.put("/system/llm/config")
+async def put_llm_config(body: LLMConfigUpdate) -> dict:
+    payload = body.model_dump(exclude_none=True)
+    try:
+        warnings = user_config.update(payload)
+    except user_config.ConfigError as exc:
+        raise _config_error(exc) from None
+    except OSError:
+        raise HTTPException(
+            status_code=500,
+            detail={"field": "file", "message": "Could not save the AI provider settings file."},
+        ) from None
+    out = user_config.public_config()
+    out["warnings"] = warnings
+    return out
+
+
+@router.post("/system/llm/models")
+async def fetch_llm_models(body: LLMProbeRequest) -> dict:
+    """List model ids from the provider (short timeout). Errors are classified and key-free."""
+    try:
+        pid, ov = _overrides(body)
+    except user_config.ConfigError as exc:
+        raise _config_error(exc) from None
+    r = user_config.resolve(pid, ov)
+    try:
+        result = await diagnostics.list_models(r)
+    except Exception as exc:  # noqa: BLE001
+        from app.llm import errors as llm_errors
+
+        return {
+            "ok": False,
+            "provider": r.id,
+            "models": [],
+            "error_class": llm_errors.classify_exception(exc),
+            "message": llm_errors.scrub(str(exc), r.api_key),
+        }
+    return {"ok": True, "provider": r.id, **result}
+
+
+@router.post("/system/llm/test")
+async def test_llm_connection(body: LLMProbeRequest) -> dict:
+    """Send one tiny harmless completion with the saved or supplied settings."""
+    try:
+        pid, ov = _overrides(body)
+    except user_config.ConfigError as exc:
+        raise _config_error(exc) from None
+    return await diagnostics.test_connection(user_config.resolve(pid, ov))
+
+
+@router.put("/system/llm", deprecated=True)
+async def update_llm_settings(body: LegacyLLMUpdate) -> dict:
+    """Deprecated alias of PUT /system/llm/config (provider, opt-in and fallback chain only)."""
+    provider = (body.llm_provider or settings.llm_provider or "mock").strip().lower()
+    if provider == "replay":
+        provider = "mock"
+    payload: dict = {"provider": provider}
+    if body.deepseek_opt_in is not None:
+        payload["remote_opt_in"] = body.deepseek_opt_in
+    if body.llm_fallback_chain is not None:
+        payload["fallback_chain"] = body.llm_fallback_chain
+    try:
+        user_config.update(payload)
+    except user_config.ConfigError as exc:
+        raise _config_error(exc) from None
     return {
         "llm_provider": settings.llm_provider,
-        "deepseek_opt_in": settings.deepseek_opt_in,
+        "deepseek_opt_in": user_config.remote_opted_in(),
         "llm_fallback_chain": settings.llm_fallback_chain,
     }
-

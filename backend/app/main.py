@@ -4,6 +4,8 @@ import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -24,6 +26,9 @@ logger = logging.getLogger("app.api")
 async def lifespan(app: FastAPI):
     """Manage startup/shutdown: config check, MongoDB client, auth token, indexes, migrations, job reconciliation."""
     setup_logging()
+    from app.llm import user_config
+
+    user_config.load()  # AI provider choice + keys saved from Settings (env still wins)
     settings.check_required_settings()
     initialize_auth()
     await init_client()
@@ -261,6 +266,14 @@ def create_app() -> FastAPI:
         tags=["assistant"],
         dependencies=[Depends(verify_token)],
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+        """Default 422 body, except AI-provider routes never echo submitted values (API keys)."""
+        if request.url.path.startswith("/api/system/llm"):
+            errors = [{"loc": e.get("loc"), "msg": e.get("msg"), "type": e.get("type")} for e in exc.errors()]
+            return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, content={"detail": errors})
+        return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(ValueError)
     async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:

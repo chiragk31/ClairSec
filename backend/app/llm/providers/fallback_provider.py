@@ -12,6 +12,7 @@ from typing import Any
 
 from app.llm.models import LLMRequest, LLMResponse, ModelDescriptor
 from app.llm.provider import LLMProvider
+from app.llm.redaction import redact_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,11 @@ class FallbackProvider:
         self._emitter = emitter
         self._last_used_provider: str = providers[0].descriptor.provider
         self._last_descriptor: ModelDescriptor = providers[0].descriptor
+        # Whether the CONFIGURED primary is offline: static, independent of call order.
+        self._configured_offline: bool = providers[0].descriptor.provider in OFFLINE_PROVIDERS
+        # Sticky record of what actually answered, for the scan mode badge.
+        self._providers_used: list[str] = []
+        self._fallbacks: list[dict[str, str]] = []
 
     @property
     def descriptor(self) -> ModelDescriptor:
@@ -36,8 +42,33 @@ class FallbackProvider:
         return self._last_used_provider
 
     @property
+    def configured_offline(self) -> bool:
+        """True when the primary (first) provider is itself offline."""
+        return self._configured_offline
+
+    @property
+    def providers_used(self) -> list[str]:
+        """Ordered unique ids of every provider that produced an answer so far."""
+        return list(self._providers_used)
+
+    @property
+    def fallbacks(self) -> list[dict[str, str]]:
+        return list(self._fallbacks)
+
+    @property
+    def any_offline_used(self) -> bool:
+        return any(p in OFFLINE_PROVIDERS for p in self._providers_used)
+
+    @property
     def fell_back_to_offline(self) -> bool:
-        return self._last_used_provider in OFFLINE_PROVIDERS
+        """Sticky: the offline mock answered at least once (not just the latest call)."""
+        return self.any_offline_used or self._last_used_provider in OFFLINE_PROVIDERS
+
+    def _record_used(self, resp: LLMResponse) -> None:
+        self._last_used_provider = resp.descriptor.provider
+        self._last_descriptor = resp.descriptor
+        if resp.descriptor.provider not in self._providers_used:
+            self._providers_used.append(resp.descriptor.provider)
 
     async def complete(self, *, request: LLMRequest) -> LLMResponse:
         last_exc: Exception | None = None
@@ -56,8 +87,7 @@ class FallbackProvider:
                     await self._emit_fallback(request.scan_id, pname, next_name, resp.malformed_error or "malformed output")
                     continue
 
-                self._last_used_provider = resp.descriptor.provider
-                self._last_descriptor = resp.descriptor
+                self._record_used(resp)
                 return resp
             except Exception as exc:
                 last_exc = exc
@@ -69,8 +99,7 @@ class FallbackProvider:
                 raise
 
         if last_resp is not None:
-            self._last_used_provider = last_resp.descriptor.provider
-            self._last_descriptor = last_resp.descriptor
+            self._record_used(last_resp)
             return last_resp
         if last_exc is not None:
             raise last_exc
@@ -78,9 +107,11 @@ class FallbackProvider:
 
     async def _emit_fallback(self, scan_id: str, failed_name: str, next_name: str, reason: str) -> None:
         title = f"LLM fallback: {failed_name} failed, using {next_name}"
-        logger.warning("%s (%s)", title, reason)
+        safe_reason = redact_secrets(reason)
+        self._fallbacks.append({"from": failed_name, "to": next_name, "reason": safe_reason[:300]})
+        logger.warning("%s (%s)", title, safe_reason[:300])
         if self._emitter:
             try:
-                await self._emitter(scan_id, "system", "warning", title, detail=reason[:300])
+                await self._emitter(scan_id, "system", "warning", title, detail=safe_reason[:300])
             except Exception:
                 pass

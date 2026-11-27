@@ -57,6 +57,38 @@ REDACTION_RULES = [
 ]
 
 
+# Runtime registry of the user's own LLM API keys. They are not pattern-shaped (a custom
+# endpoint can use any key format), so they are scrubbed by exact value everywhere
+# redact_secrets() is applied: prompts, evidence, error text (THREAT_MODEL C5.2).
+_REGISTERED_SECRETS: set[str] = set()
+_MIN_SECRET_LEN = 6
+
+
+def register_secret(value: str | None) -> None:
+    """Add a configured API key to the runtime scrubber."""
+    v = (value or "").strip()
+    if len(v) >= _MIN_SECRET_LEN:
+        _REGISTERED_SECRETS.add(v)
+
+
+def unregister_secret(value: str | None) -> None:
+    _REGISTERED_SECRETS.discard((value or "").strip())
+
+
+def clear_registered_secrets() -> None:
+    _REGISTERED_SECRETS.clear()
+
+
+def scrub_registered_secrets(text: str) -> str:
+    """Replace every registered key (longest first) with a placeholder."""
+    if not text:
+        return text
+    for secret in sorted(_REGISTERED_SECRETS, key=len, reverse=True):
+        if secret in text:
+            text = text.replace(secret, "<redacted:llm_key>")
+    return text
+
+
 def is_file_denied(file_path: str | Path) -> bool:
     """Return True if the file matches any C5.1 deny-list pattern."""
     name = Path(file_path).name.lower()
@@ -87,7 +119,7 @@ def redact_secrets(text: str) -> str:
     if not text:
         return text
 
-    scrubbed = text
+    scrubbed = scrub_registered_secrets(text)
     for pattern, replacement in REDACTION_RULES:
         scrubbed = pattern.sub(replacement, scrubbed)
 

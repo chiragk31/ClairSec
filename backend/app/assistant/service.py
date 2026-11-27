@@ -316,7 +316,12 @@ def offline_answer(message: str, f: Facts, simple: bool) -> tuple[str, list[str]
 
 
 async def llm_answer(message: str, f: Facts, simple: bool, scan_id: str | None) -> tuple[str, list[str]] | None:
-    provider = build_provider()
+    try:
+        # build_provider enforces the remote opt-in and key requirement; if the configured
+        # provider cannot be used the assistant answers offline instead of sending data out.
+        provider = build_provider()
+    except Exception:  # noqa: BLE001
+        return None
     if is_offline_provider(provider):
         return None
     system = PromptRegistry().get_prompt("assistant.answer", "v1")

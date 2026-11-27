@@ -39,6 +39,12 @@ class Settings(BaseSettings):
     deepseek_opt_in: bool = False
     llm_fallback_chain: str = "ollama,deepseek,mock"
 
+    # User-editable AI provider config written by Settings (keys stored per provider).
+    # Environment variables still win for keys. See docs/SECURITY.md (LLM key storage).
+    llm_config_path: str = "~/.clairsec/llm_config.json"
+    # Explicit opt-in to send project code and findings to any remote LLM provider.
+    llm_remote_opt_in: bool = False
+
     # Ollama URL and model for local AI execution per FEATURES.md F4
     # Database fallback: when MongoDB is unreachable at startup, run on an in-memory
     # database so Demo mode works with nothing else installed (Round 3 audit D3).
@@ -154,13 +160,15 @@ class Settings(BaseSettings):
             missing.append("MONGODB_URL")
         if not self.workspace_root or not self.workspace_root.strip():
             missing.append("WORKSPACE_ROOT")
-        if self.llm_provider == "deepseek":
-            import os
-            if not (self.deepseek_api_key.strip() or os.environ.get("DEEPSEEK_API_KEY", "").strip()):
-                missing.append("DEEPSEEK_API_KEY")
-        elif self.llm_provider not in ("mock", "replay", "ollama"):
-            if not self.llm_api_key or not self.llm_api_key.strip():
-                missing.append("LLM_API_KEY")
+        from app.llm.catalog import get_spec
+        from app.llm.user_config import key_for
+
+        spec = get_spec(self.llm_provider)
+        if spec is not None:
+            if spec.remote and spec.key_required and not key_for(spec.id):
+                missing.append(spec.env_keys[0] if spec.env_keys else "LLM_API_KEY")
+        elif self.llm_provider not in ("replay",) and not (self.llm_api_key or "").strip():
+            missing.append("LLM_API_KEY")
         if missing:
             raise RuntimeError(
                 f"Startup failed: missing required setting(s): {', '.join(missing)}. "

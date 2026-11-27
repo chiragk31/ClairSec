@@ -3,9 +3,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme/tokens.dart';
 import '../../core/theme/theme_provider.dart';
 import '../../providers/projects_provider.dart';
-import '../../services/api_client.dart';
 import '../../services/health_service.dart';
 import '../shared/page_header.dart';
+import 'ai_provider_card.dart';
 
 /// Settings screen with full Appearance section (UI_SYSTEM.md §2.4, PLAN.md Round 1).
 class SettingsScreen extends ConsumerWidget {
@@ -249,8 +249,8 @@ class SettingsScreen extends ConsumerWidget {
                   ),
                   const SizedBox(height: ClairSpacing.xl),
 
-                  // ── LLM Provider Section ───────────────────────────────────
-                  const _LlmProvidersSection(),
+                  // ── AI provider ────────────────────────────────────────────
+                  const AiProviderCard(),
                   const SizedBox(height: ClairSpacing.xl),
 
                   // ── About Section ──────────────────────────────────────────
@@ -484,111 +484,6 @@ class _SettingValue extends StatelessWidget {
       style: Theme.of(context).textTheme.bodyMedium?.copyWith(
             color: tokens.textSecondary,
           ),
-    );
-  }
-}
-
-class _LlmProvidersSection extends StatefulWidget {
-  const _LlmProvidersSection();
-
-  @override
-  State<_LlmProvidersSection> createState() => _LlmProvidersSectionState();
-}
-
-class _LlmProvidersSectionState extends State<_LlmProvidersSection> {
-  Map<String, dynamic>? _preflight;
-  bool _saving = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
-
-  Future<void> _load() async {
-    try {
-      final resp = await apiClient.get('/api/system/preflight');
-      if (mounted && resp.data is Map) {
-        setState(() => _preflight = Map<String, dynamic>.from(resp.data as Map));
-      }
-    } catch (_) {
-      // Backend offline in tests or disconnected state.
-    }
-  }
-
-  Future<void> _toggleDeepSeekOptIn(bool value) async {
-    setState(() => _saving = true);
-    try {
-      await apiClient.put('/api/system/llm', data: {'deepseek_opt_in': value});
-      await _load();
-    } catch (_) {
-    } finally {
-      if (mounted) setState(() => _saving = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = context.tokens;
-    final llm = (_preflight?['llm'] as Map?)?.cast<String, dynamic>() ?? const {};
-    final active = (llm['provider'] ?? 'Configured in Environment').toString();
-    final chain = (llm['fallback_chain'] as List?)?.join(' → ') ?? 'ollama → deepseek → mock';
-    final optIn = llm['deepseek_opt_in'] == true;
-    final providers = (llm['providers'] as Map?)?.cast<String, dynamic>() ?? const {};
-
-    String statusFor(String name) {
-      final info = (providers[name] as Map?)?.cast<String, dynamic>();
-      if (info == null) return 'Unknown';
-      final isAct = info['active'] == true;
-      final isReach = info['reachable'] == true;
-      final isConf = info['configured'] == true;
-      if (isAct && isReach) return 'Active · Reachable';
-      if (isReach) return 'Reachable';
-      if (isConf) return 'Configured (unreachable/offline)';
-      return 'Not configured';
-    }
-
-    return _SettingsSection(
-      title: 'LLM Providers & Fallback',
-      children: [
-        _SettingTile(
-          label: 'Active Provider',
-          description: 'Fallback chain: $chain',
-          trailing: _SettingValue(value: active),
-        ),
-        if (providers.isNotEmpty)
-          for (final name in ['ollama', 'deepseek', 'anthropic', 'mock'])
-            _SettingTile(
-              label: name.toUpperCase(),
-              description: statusFor(name),
-            ),
-        _SettingTile(
-          label: 'Allow DeepSeek external fallback',
-          description:
-              'Data sent to DeepSeek leaves this machine (redacted first). '
-              'Warning: avoid sending untrusted/private GitHub repos without review.',
-          trailing: Switch(
-            value: optIn,
-            onChanged: _saving ? null : _toggleDeepSeekOptIn,
-          ),
-        ),
-        if (optIn)
-          Padding(
-            padding: const EdgeInsets.all(ClairSpacing.md),
-            child: Row(
-              children: [
-                Icon(Icons.warning_amber, size: 16, color: tokens.warning),
-                const SizedBox(width: ClairSpacing.xs),
-                Expanded(
-                  child: Text(
-                    'External AI fallback enabled: redacted code excerpts may be sent to api.deepseek.com.',
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(color: tokens.warning),
-                  ),
-                ),
-              ],
-            ),
-          ),
-      ],
     );
   }
 }

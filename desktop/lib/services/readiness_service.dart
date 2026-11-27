@@ -83,7 +83,9 @@ class ReadinessService {
     final llmProvider = llm['provider'] as String? ?? 'mock';
     final keyConfigured = llm['key_configured'] == true;
     final ollamaModelReady = ollama['model_ready'] == true;
+    final activeLlm = (llm['active'] as Map?)?.cast<String, dynamic>() ?? const {};
     final llmOk = keyConfigured ||
+        (llmProvider != 'ollama' && activeLlm['configured'] == true) ||
         llmProvider == 'mock' ||
         (llmProvider == 'ollama' && ollamaModelReady);
     final memoryFallback = mongo['fallback'] == 'memory';

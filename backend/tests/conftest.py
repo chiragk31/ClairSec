@@ -92,6 +92,37 @@ def _isolate_auth_token_path(tmp_path_factory):
     settings.auth_token_path = original
 
 
+@pytest.fixture(autouse=True)
+def _isolate_llm_config(tmp_path, monkeypatch):
+    """
+    Keep AI provider config out of the developer's real ~/.clairsec and make every test start
+    from a clean in-memory state; restore any runtime-mutated provider settings afterwards.
+    """
+    from app.core.config import settings
+    from app.llm import diagnostics, user_config
+    from app.llm.catalog import CATALOG
+    from app.llm.redaction import clear_registered_secrets
+
+    monkeypatch.setattr(settings, "llm_config_path", str(tmp_path / "llm_config.json"))
+    # Hermetic: a developer's real provider keys in the environment must not leak into tests.
+    for spec in CATALOG.values():
+        for name in spec.env_keys:
+            if name != "LLM_API_KEY":
+                monkeypatch.delenv(name, raising=False)
+    saved = {
+        k: getattr(settings, k)
+        for k in ("llm_provider", "llm_fallback_chain", "llm_remote_opt_in", "deepseek_opt_in")
+    }
+    user_config.reset_state()
+    diagnostics.clear_probe_cache()
+    yield
+    for k, v in saved.items():
+        setattr(settings, k, v)
+    user_config.reset_state()
+    diagnostics.clear_probe_cache()
+    clear_registered_secrets()
+
+
 @pytest.fixture(scope="session")
 def app(_isolate_auth_token_path):
     """Create a FastAPI app instance with auth and database mock initialized."""

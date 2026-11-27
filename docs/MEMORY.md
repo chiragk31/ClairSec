@@ -794,6 +794,30 @@ Defects found by the live runs and fixed:
   - Windows cp1252 console made every log line with "→" raise "Logging error" -> stdout/stderr errors=replace.
   - Pipeline API now returns report_id.
 Still manual: launching the Flutter app and clicking through it; real Anthropic answers (no key here).
+
+[2026-11-28] AI provider configuration (Settings > AI provider)
+Built on DeepSeekProvider/FallbackProvider/PUT /system/llm from commits 8aaeb42, 2a386ed.
+  - Backend: llm/catalog.py (12 providers), llm/user_config.py (~/.clairsec/llm_config.json,
+    atomic owner-only write, keys per provider, env wins), generic OpenAICompatibleProvider
+    (DeepSeekProvider is now a thin preset), llm/diagnostics.py (models, test, cached probe),
+    GET/PUT /system/llm/config, POST /system/llm/models, POST /system/llm/test; PUT /system/llm
+    kept as a deprecated alias. Preflight llm.active reports provider, model, key_set and a real
+    cached reachability probe (None = not probed).
+  - Audit fixes: remote opt-in enforced inside build_provider (assistant included); scan mode and
+    llm descriptor re-derived from the provider actually used on every terminal path
+    (FallbackProvider tracks providers_used / any_offline_used); is_offline_provider is static
+    for a chain (canned fixer diffs no longer depend on call order); legacy PUT validated.
+  - Flutter: features/settings/ai_provider_card.dart replaces _LlmProvidersSection.
+Measured: backend 511 passed / 2 failed / 15 deselected on the full -m "not docker and not llm"
+  run (the 2 failures, tests/test_isolation_env_redaction.py, were caused by another agent's
+  concurrent isolation edits and pass in isolation: 6 passed); new tests/test_llm_provider_config.py
+  53 passed. Flutter: flutter analyze 0 issues; flutter test 144 passed (18 new in
+  ai_provider_card_test.dart). Real-socket check against a local fake OpenAI-compatible server:
+  test connection ok / bad_key classification / model listing worked.
+Unverified: no real provider (OpenAI, Gemini, Groq, ...) or real key was used; parameter
+  adaptation (max_completion_tokens, response_format) is exercised only against mocks.
+  Behaviour change: anthropic from env now also needs the remote opt-in (LLM_REMOTE_OPT_IN=true
+  or the Settings checkbox), otherwise scans fall back with a warning event.
 ```
 
 ## What the Fixer Does

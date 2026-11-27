@@ -20,7 +20,12 @@ from typing import Any
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.agents.verifier import smoke_suite
-from app.llm.factory import build_fallback_provider, build_provider, provider_name_for_scan
+from app.llm.factory import (
+    apply_llm_record,
+    build_fallback_provider_with_notes,
+    build_provider,
+    provider_name_for_scan,
+)
 from app.agents.attacker.attacker import AttackerAgent
 from app.agents.attacker.repository import TestCaseRepository
 from app.agents.builder.builder import BuilderAgent
@@ -246,6 +251,7 @@ class ScanService:
 
         target_handle: TargetHandle | None = None
         own_handle = False
+        llm = None
 
         try:
             logger.info(
@@ -269,19 +275,19 @@ class ScanService:
                 scan.mode = "demo"
                 llm = build_provider("mock")
             else:
-                # The mode badge must say which AI actually ran (FEATURES.md F4).
-                scan.mode = {
-                    "mock": "live_offline_ai",
-                    "replay": "live_offline_ai",
-                    "ollama": "live_local_ai",
-                    "deepseek": "live",
-                }.get(provider_name, "live")
-                llm = build_fallback_provider(provider_name, emitter=event_bus.emit)
-            scan.llm = {
-                "provider": llm.descriptor.provider,
-                "model_id": llm.descriptor.model_id,
-                "prompt_registry_digest": _prompt_digest(),
-            }
+                llm, skipped = build_fallback_provider_with_notes(provider_name, emitter=event_bus.emit)
+                for note in skipped:
+                    # Never silently drop a provider the user chose: say why it is not used.
+                    await event_bus.emit(
+                        scan.id,
+                        "system",
+                        "warning",
+                        f"AI provider '{note['provider']}' not used",
+                        detail=note["reason"],
+                    )
+            # The mode badge and llm descriptor say which AI is actually running (F4);
+            # they are re-derived from what answered on every terminal path below.
+            apply_llm_record(scan, llm, _prompt_digest())
 
             if project.container_id and project.proxy_port:
                 target_handle = ContainerTargetHandle(
@@ -717,16 +723,8 @@ class ScanService:
                     rf["verification_outcome"] = ver_records_map[rf["id"]]
             scan.posture = compute_posture(findings=raw_findings, test_cases=raw_tests)
 
-            # Update scan mode & llm descriptor if FallbackProvider fell back to another/offline provider
-            actual_provider = getattr(llm, "last_used_provider", llm.descriptor.provider)
-            if scan.mode != "demo" and actual_provider != (scan.llm or {}).get("provider"):
-                scan.llm = {
-                    "provider": actual_provider,
-                    "model_id": llm.descriptor.model_id,
-                    "prompt_registry_digest": _prompt_digest(),
-                }
-                if getattr(llm, "fell_back_to_offline", False):
-                    scan.mode = "live_offline_ai"
+            # Re-derive provider/model and mode from what actually answered (F4).
+            apply_llm_record(scan, llm)
 
             # ── 7. Complete Scan Record ───────────────────────────────
             set_log_context(stage="completed")
@@ -814,6 +812,7 @@ class ScanService:
                     cur_scan.state = "cancelled"
                     cur_scan.terminal_reason = "user_cancelled"
                     cur_scan.ended_at = datetime.now(timezone.utc)
+                    apply_llm_record(cur_scan, llm)
                     await self._scan_repo.update(cur_scan)
             except Exception as repo_err:
                 logger.error("Failed to persist cancelled status for scan %s: %s", scan_id[:8], repo_err)
@@ -843,6 +842,7 @@ class ScanService:
             scan.error = str(exc)
             scan.terminal_reason = f"pipeline_failed_{failed_stage}"
             scan.ended_at = datetime.now(timezone.utc)
+            apply_llm_record(scan, llm)
             try:
                 await self._scan_repo.update(scan)
             except Exception as repo_err:  # noqa: BLE001
