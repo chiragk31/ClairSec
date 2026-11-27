@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 # How many trailing lines of a failed build to surface. The failure is always
 # at the end, so this is a tail, never a head.
-_BUILD_LOG_TAIL_LINES = 60
+_BUILD_LOG_TAIL_LINES = 30
 
 # Packages that only exist on Windows. A requirements.txt produced by
 # `pip freeze` on Windows commonly contains these, and they can never install
@@ -137,7 +137,7 @@ FROM {base_image}
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONPATH=/app
-
+{sys_deps_directive}
 WORKDIR /app
 
 # Copy the project, then install from its manifest (as root). The whole tree is
@@ -157,7 +157,7 @@ FROM {base_image}
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONPATH=/app
-
+{sys_deps_directive}
 WORKDIR /app
 
 COPY . .
@@ -366,15 +366,19 @@ class DockerManager:
         dep_posix = dependency_file.replace("\\", "/").strip("/") if dependency_file else None
         port = str(settings.docker_target_port)
         base_image = settings.docker_base_image
+        app_attr = _detect_fastapi_attr(workspace_path / entry_posix)
 
+        extra_pythonpath: str | None = None
         if "/" in entry_posix:
             app_dir, bare_filename = entry_posix.rsplit("/", 1)
             bare_module = bare_filename.removesuffix(".py")
-            uvicorn_args = f"{bare_module}:app --app-dir {app_dir} --host 0.0.0.0 --port {port}"
+            uvicorn_args = f"{bare_module}:{app_attr} --app-dir {app_dir} --host 0.0.0.0 --port {port}"
+            if "/" in app_dir:
+                extra_pythonpath = f"{SANDBOX_RUN_DIR}/{app_dir.split('/', 1)[0]}"
         else:
             bare_module = entry_posix.removesuffix(".py")
-            uvicorn_args = f"{bare_module}:app --host 0.0.0.0 --port {port}"
-        cmd_directive = _writable_cmd(uvicorn_args)
+            uvicorn_args = f"{bare_module}:{app_attr} --host 0.0.0.0 --port {port}"
+        cmd_directive = _writable_cmd(uvicorn_args, extra_pythonpath=extra_pythonpath)
 
         user_directive = ""
         if settings.docker_non_root:
@@ -395,10 +399,32 @@ class DockerManager:
         # No usable manifest in the sandbox copy: infer one from the project's imports.
         if not dep_posix or not (workspace_path / dep_posix).is_file():
             dep_posix = write_inferred_requirements(workspace_path)
+        elif dep_posix.endswith(".txt"):
+            sanitized = _sanitize_requirements_txt(workspace_path, dep_posix)
+            if sanitized:
+                dep_posix = sanitized
+        elif dep_posix.endswith("pyproject.toml"):
+            extracted = _extract_pyproject_requirements(workspace_path, dep_posix)
+            if extracted:
+                dep_posix = extracted
+
+        dep_blob = ""
+        if dep_posix and (workspace_path / dep_posix).is_file():
+            try:
+                dep_blob = (workspace_path / dep_posix).read_text(encoding="utf-8", errors="replace").lower()
+            except OSError:
+                pass
+        sys_deps_directive = ""
+        if any(pkg in dep_blob for pkg in ("psycopg2", "mysqlclient", "uwsgi", "greenlet")):
+            sys_deps_directive = (
+                "\nRUN apt-get update && apt-get install -y --no-install-recommends "
+                "gcc libpq-dev python3-dev && rm -rf /var/lib/apt/lists/*\n"
+            )
 
         if dep_posix and dep_posix.endswith(".txt"):
             content = _DOCKERFILE_TEMPLATE.format(
                 base_image=base_image,
+                sys_deps_directive=sys_deps_directive,
                 dep_file=dep_posix,
                 port=port,
                 cmd_directive=cmd_directive,
@@ -407,6 +433,7 @@ class DockerManager:
         else:
             content = _DOCKERFILE_PYPROJECT_TEMPLATE.format(
                 base_image=base_image,
+                sys_deps_directive=sys_deps_directive,
                 port=port,
                 cmd_directive=cmd_directive,
                 user_directive=user_directive,
@@ -1237,7 +1264,96 @@ def write_inferred_requirements(workspace_path: Path) -> str:
 SANDBOX_RUN_DIR = "/tmp/app"
 
 
-def _writable_cmd(uvicorn_args: str) -> str:
+def _detect_fastapi_attr(entry_file: Path) -> str:
+    """Detect the module-level FastAPI() variable name via AST, defaulting to 'app'."""
+    import ast
+
+    if not entry_file.is_file():
+        return "app"
+    try:
+        tree = ast.parse(entry_file.read_text(encoding="utf-8", errors="replace"))
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                fn = node.value.func
+                fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                if fn_name == "FastAPI" and node.targets and isinstance(node.targets[0], ast.Name):
+                    return node.targets[0].id
+    except Exception:
+        pass
+    return "app"
+
+
+def _sanitize_requirements_txt(workspace_path: Path, dep_posix: str) -> str | None:
+    """
+    Strip Windows-only packages and local Windows paths from requirements.txt in the
+    workspace copy, writing requirements.clairsec.txt when changes are needed.
+    """
+    src = workspace_path / dep_posix
+    if not src.is_file():
+        return None
+    lines = src.read_text(encoding="utf-8", errors="replace").splitlines()
+    kept: list[str] = []
+    changed = False
+    for raw in lines:
+        low = raw.strip().lower()
+        if not low or low.startswith("#"):
+            kept.append(raw)
+            continue
+        pkg_name = low.split("==")[0].split(">=")[0].split("<=")[0].split("~=")[0].split("[")[0].strip()
+        if pkg_name in _WINDOWS_ONLY_PACKAGES or ":\\" in raw:
+            changed = True
+            continue
+        kept.append(raw)
+    if not changed:
+        return None
+    out = workspace_path / INFERRED_REQUIREMENTS
+    out.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    return INFERRED_REQUIREMENTS
+
+
+def _extract_pyproject_requirements(workspace_path: Path, dep_posix: str) -> str | None:
+    """
+    Extract dependencies from PEP 621 [project.dependencies] or [tool.poetry.dependencies]
+    into requirements.clairsec.txt so pyproject-only projects build without setuptools
+    flat-layout errors.
+    """
+    try:
+        import tomllib
+    except ImportError:
+        return None
+    src = workspace_path / dep_posix
+    if not src.is_file():
+        return None
+    try:
+        data = tomllib.loads(src.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+
+    deps: list[str] = []
+    proj_deps = (data.get("project") or {}).get("dependencies")
+    if isinstance(proj_deps, list):
+        deps.extend(str(d) for d in proj_deps if d)
+
+    poetry_deps = ((data.get("tool") or {}).get("poetry") or {}).get("dependencies")
+    if isinstance(poetry_deps, dict):
+        for name, spec in poetry_deps.items():
+            if str(name).lower() == "python":
+                continue
+            if isinstance(spec, str) and spec.startswith("^"):
+                deps.append(f"{name}>={spec[1:]}")
+            elif isinstance(spec, str) and spec != "*":
+                deps.append(f"{name}{spec}")
+            else:
+                deps.append(str(name))
+
+    if not deps:
+        return None
+    out = workspace_path / INFERRED_REQUIREMENTS
+    out.write_text("\n".join(deps) + "\n", encoding="utf-8")
+    return INFERRED_REQUIREMENTS
+
+
+def _writable_cmd(uvicorn_args: str, extra_pythonpath: str | None = None) -> str:
     """
     CMD that keeps the root filesystem read-only (THREAT_MODEL C3.2) yet lets the app write.
 
@@ -1246,10 +1362,11 @@ def _writable_cmd(uvicorn_args: str) -> str:
     therefore copies /app into the writable tmpfs at /tmp/app and runs from there, so
     relative writes land in throwaway memory and the image itself is never modified.
     """
+    py_path = f"{SANDBOX_RUN_DIR}:{extra_pythonpath}" if extra_pythonpath else SANDBOX_RUN_DIR
     script = (
         f"mkdir -p {settings.docker_sqlite_data_dir} {SANDBOX_RUN_DIR} && "
         f"cp -a /app/. {SANDBOX_RUN_DIR}/ && cd {SANDBOX_RUN_DIR} && "
-        f"export HOME=/tmp PYTHONPATH={SANDBOX_RUN_DIR} && "
+        f"export HOME=/tmp PYTHONPATH={py_path} && "
         f"exec uvicorn {uvicorn_args}"
     )
     return 'CMD ["sh", "-c", "' + script.replace('"', '\\"') + '"]'
