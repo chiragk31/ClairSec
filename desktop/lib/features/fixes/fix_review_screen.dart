@@ -209,6 +209,12 @@ class _FixPane extends StatelessWidget {
             DiffViewer(fileDiff: f),
             const SizedBox(height: ClairSpacing.md),
           ],
+          if (p.noPatchReason != null && p.noPatchReason!.isNotEmpty) ...[
+            _Block(
+              title: 'Why no patch was applied',
+              body: p.noPatchReason!,
+            ),
+          ],
           if (p.applyError != null) ...[
             _Block(title: 'Why the fix failed', body: _explainApplyError(p.applyError!)),
             _Block(title: 'Apply error', body: p.applyError!, mono: true),

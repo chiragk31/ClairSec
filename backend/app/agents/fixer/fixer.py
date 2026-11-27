@@ -32,6 +32,7 @@ from app.agents.fixer.schemas import (
     PatchValidation,
 )
 from app.isolation.workspace import WorkspaceManager
+from app.llm.accounting import LLMCallLedger
 from app.llm.models import AgentName, LLMRequest, Message, TrustLevel
 from app.llm.prompts.registry import PromptRegistry
 from app.llm.provider import LLMProvider
@@ -126,6 +127,7 @@ class FixerAgent:
         self._patch_repo = patch_repo or PatchRepository()
         self._workspace_manager = workspace_manager or WorkspaceManager()
         self._prompt_registry = prompt_registry or PromptRegistry()
+        self._ledger = LLMCallLedger()
         self._emitter = emitter
 
     async def fix_finding(
@@ -213,11 +215,17 @@ class FixerAgent:
         llm_call_id: str | None = None
 
         cat = finding.category.upper()
-        if cat in _CANONICAL_DIFFS and (is_offline_provider(self._provider) or not source_code):
+        no_patch_reason: str | None = None
+        if cat in _CANONICAL_DIFFS and is_offline_provider(self._provider):
             canon = _CANONICAL_DIFFS[cat]
             root_cause = canon["root_cause"]
             rationale = canon["rationale"]
             proposed_diff = canon["diff"]
+        elif is_offline_provider(self._provider):
+            no_patch_reason = (
+                f"Offline/mock provider only has canonical patches for demo fixture categories, "
+                f"not '{finding.category}'. Configure a live AI provider in Settings."
+            )
         else:
             try:
                 prompt_text = self._prompt_registry.get_prompt(
@@ -243,19 +251,23 @@ class FixerAgent:
                     agent=AgentName.FIXER,
                 )
                 resp = await self._provider.complete(request=req)
-                if resp.parsed and isinstance(resp.parsed, FixerProposal):
+                call_rec = await self._ledger.record_call(request=req, response=resp)
+                llm_call_id = call_rec.id
+                if resp.malformed_output:
+                    no_patch_reason = f"LLM returned malformed patch output: {resp.malformed_error or 'schema validation failed'}"
+                elif resp.parsed and isinstance(resp.parsed, FixerProposal):
                     root_cause = resp.parsed.root_cause
                     rationale = resp.parsed.rationale
                     if resp.parsed.files:
                         proposed_diff = resp.parsed.files[0].diff
                         target_file = resp.parsed.files[0].path
+                    else:
+                        no_patch_reason = "LLM response did not include any file diffs."
+                else:
+                    no_patch_reason = "LLM response did not contain a valid FixerProposal."
             except Exception as exc:
-                logger.debug("Fixer LLM call failed: %s; using deterministic fallback", exc)
-                if cat in _CANONICAL_DIFFS:
-                    canon = _CANONICAL_DIFFS[cat]
-                    root_cause = canon["root_cause"]
-                    rationale = canon["rationale"]
-                    proposed_diff = canon["diff"]
+                logger.warning("Fixer LLM call failed: %s", exc)
+                no_patch_reason = f"LLM provider error during patch generation: {exc}"
 
         if not proposed_diff:
             record = PatchRecord(
@@ -264,11 +276,13 @@ class FixerAgent:
                 project_id=project_id,
                 files=[],
                 diff_stats=DiffStats(),
-                rationale="Failed to generate patch proposal",
-                root_cause="Patch generation failure",
+                rationale=rationale or "Failed to generate patch proposal",
+                root_cause=root_cause or "Patch generation failure",
                 prompt_version="v1.0",
+                llm_call_id=llm_call_id,
                 applied=False,
                 apply_error="patch_generation_failed",
+                no_patch_reason=no_patch_reason or "patch_generation_failed",
                 workspace="modified",
                 validation=PatchValidation(ast_parsed=False, path_check_passed=False, size_ok=False),
             )
@@ -295,6 +309,7 @@ class FixerAgent:
             applied=applied,
             applied_at=None,
             apply_error=apply_error,
+            no_patch_reason=apply_error if not applied else None,
             workspace="modified",
             validation=validation,
         )

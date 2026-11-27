@@ -796,6 +796,10 @@ Defects found by the live runs and fixed:
 Still manual: launching the Flutter app and clicking through it; real Anthropic answers (no key here).
 ```
 
+## What the Fixer Does
+
+The Fixer takes each runtime-confirmed vulnerability, reads only the affected file from `scan_workspace/` (never the user's original project), and asks the configured LLM (using `fixer.generate_patch.v1` with schema validation and one repair retry) for a minimal unified diff. When running with the offline mock provider on the demo fixture, it uses built-in canonical diffs; otherwise, if the model cannot produce a valid patch it records a clear `no_patch_reason` for the Fix Review screen. Every proposed diff is checked by the pure-Python `PatchEngine` against path containment (`C2.1`/`C2.2`/`C2.4`), a 256 KB size cap, and `ast.parse` syntax validation before being written to `modified_workspace/` for the Verifier to re-test.
+
 ## Do not record here
 
 - secrets

@@ -81,6 +81,7 @@ class PatchRecord(BaseModel):
     applied: bool = False
     applied_at: str | None = None
     apply_error: str | None = None
+    no_patch_reason: str | None = None
     workspace: str = "modified"
     validation: PatchValidation = Field(default_factory=PatchValidation)
     created_at: str = Field(default_factory=_now_iso)

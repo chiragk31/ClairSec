@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import re
 from typing import Dict, Tuple
 
 PROMPTS_DIR = Path(__file__).resolve().parent
@@ -67,7 +68,11 @@ class PromptRegistry:
 
         template = self._prompts[key]
         if kwargs:
-            return template.format(**kwargs)
+            return re.sub(
+                r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}",
+                lambda m: str(kwargs[m.group(1)]) if m.group(1) in kwargs else m.group(0),
+                template,
+            )
         return template
 
     def list_prompts(self) -> list[tuple[str, str]]:

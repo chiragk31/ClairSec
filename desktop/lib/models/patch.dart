@@ -194,6 +194,7 @@ class Patch {
   final String rationale;
   final bool applied;
   final String? applyError;
+  final String? noPatchReason;
   final List<FileDiff> files;
   final DiffStats diffStats;
   final PatchValidation validation;
@@ -211,6 +212,7 @@ class Patch {
     required this.diffStats,
     required this.validation,
     this.applyError,
+    this.noPatchReason,
     this.verification,
   });
 
@@ -224,6 +226,8 @@ class Patch {
         rationale: json['rationale'] as String? ?? '',
         applied: json['applied'] as bool? ?? false,
         applyError: (json['applyError'] ?? json['apply_error']) as String?,
+        noPatchReason:
+            (json['noPatchReason'] ?? json['no_patch_reason']) as String?,
         files: ((json['files'] as List<dynamic>?) ?? const [])
             .map((e) => FileDiff.fromJson(e as Map<String, dynamic>))
             .toList(),
