@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme/tokens.dart';
 import '../../models/project.dart';
+import '../../providers/findings_provider.dart';
 import '../../providers/projects_provider.dart';
+import '../../providers/scans_provider.dart';
 import '../shared/page_header.dart';
 import '../shared/empty_state.dart';
 import 'widgets/autopilot_dialog.dart';
@@ -83,13 +85,50 @@ class ProjectsScreen extends ConsumerWidget {
   }
 }
 
-class _ProjectCard extends StatelessWidget {
+class _ProjectCard extends ConsumerWidget {
   final ProjectRecord project;
 
   const _ProjectCard({required this.project});
 
+  Future<void> _confirmAndDelete(BuildContext context, WidgetRef ref) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => DeleteProjectDialog(projectName: project.name),
+    );
+    if (confirmed != true || !context.mounted) return;
+    try {
+      await ref.read(projectsProvider.notifier).deleteProject(project.id);
+      ref.invalidate(scansProvider);
+      ref.invalidate(allFindingsProvider);
+    } catch (e) {
+      if (!context.mounted) return;
+      final force = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Project has active jobs'),
+          content: Text('$e\n\nStop running scans/jobs and delete anyway?'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Keep running'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Stop and delete'),
+            ),
+          ],
+        ),
+      );
+      if (force == true && context.mounted) {
+        await ref.read(projectsProvider.notifier).deleteProject(project.id, force: true);
+        ref.invalidate(scansProvider);
+        ref.invalidate(allFindingsProvider);
+      }
+    }
+  }
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final tokens = context.tokens;
     final isValid = project.validationStatus == 'valid';
 
@@ -152,6 +191,11 @@ class _ProjectCard extends StatelessWidget {
                     ],
                   ),
                 ),
+              IconButton(
+                tooltip: 'Delete project',
+                onPressed: () => _confirmAndDelete(context, ref),
+                icon: Icon(Icons.delete_outline, size: 18, color: tokens.textMuted),
+              ),
             ],
           ),
           const SizedBox(height: ClairSpacing.sm),
@@ -378,6 +422,71 @@ class _InfoSection extends StatelessWidget {
             color: isError ? tokens.critical : tokens.textPrimary,
             fontWeight: FontWeight.w500,
           ),
+        ),
+      ],
+    );
+  }
+}
+
+class DeleteProjectDialog extends StatelessWidget {
+  final String projectName;
+
+  const DeleteProjectDialog({super.key, required this.projectName});
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = context.tokens;
+    return AlertDialog(
+      backgroundColor: tokens.surfaceRaised,
+      title: Text(
+        'Delete $projectName?',
+        style: Theme.of(context).textTheme.titleMedium?.copyWith(
+          color: tokens.textPrimary,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'This will permanently remove:',
+            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+              color: tokens.textSecondary,
+            ),
+          ),
+          const SizedBox(height: ClairSpacing.sm),
+          Text(
+            '• Docker containers & images built for this project\n'
+            '• Scan workspaces, reports, scans, findings & patches\n'
+            '• Project record from the database',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: tokens.textPrimary,
+              height: 1.5,
+            ),
+          ),
+          const SizedBox(height: ClairSpacing.md),
+          Text(
+            'Your original source folder on disk will NOT be touched.',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: tokens.textMuted,
+              fontStyle: FontStyle.italic,
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: tokens.critical,
+            foregroundColor: Colors.white,
+          ),
+          onPressed: () => Navigator.of(context).pop(true),
+          child: const Text('Delete project'),
         ),
       ],
     );

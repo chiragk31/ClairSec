@@ -88,4 +88,14 @@ class ProjectsService {
   Future<void> cancelPipeline(String pipelineId) async {
     await apiClient.post('/api/pipelines/$pipelineId/cancel');
   }
+
+  Future<Map<String, dynamic>> deleteProject(
+    String projectId, {
+    bool force = false,
+  }) async {
+    final response = await apiClient.delete(
+      '/api/projects/$projectId?force=$force',
+    );
+    return Map<String, dynamic>.from(response.data as Map);
+  }
 }

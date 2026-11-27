@@ -34,6 +34,16 @@ class ProjectsNotifier extends AsyncNotifier<List<ProjectRecord>> {
     // Refresh the list after import
     await refresh();
   }
+
+  Future<Map<String, dynamic>> deleteProject(
+    String projectId, {
+    bool force = false,
+  }) async {
+    final service = ref.read(projectsServiceProvider);
+    final res = await service.deleteProject(projectId, force: force);
+    await refresh();
+    return res;
+  }
 }
 
 // Polling health status (or simple future for now)

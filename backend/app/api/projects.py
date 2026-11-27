@@ -254,6 +254,39 @@ async def update_project_env(
     return ProjectResponse.from_record(updated)
 
 
+@router.delete(
+    "/projects/{project_id}",
+    summary="Delete a project and all related containers, images, workspaces, and records",
+)
+async def delete_project(
+    project_id: str,
+    force: bool = False,
+    db: AsyncIOMotorDatabase = Depends(get_database),
+) -> dict[str, Any]:
+    from app.services.project_delete_service import ProjectRunningError, delete_project_cascade
+
+    validate_project_id(project_id)
+    try:
+        result = await delete_project_cascade(project_id, db, force=force)
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except ProjectRunningError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    if result.get("partial"):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=result,
+        )
+    return result
+
+
 @router.get(
     "/projects/{project_id}/tree",
     summary="Get read-only file tree structure for preview",
