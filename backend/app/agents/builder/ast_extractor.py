@@ -75,7 +75,17 @@ class FastAPIASTVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        """Extract route decorators from function definitions."""
+        """Extract route decorators from sync function definitions."""
+        self._extract_route_from_func(node)
+        self.generic_visit(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        """Extract route decorators from async function definitions."""
+        self._extract_route_from_func(node)
+        self.generic_visit(node)
+
+    def _extract_route_from_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        """Extract route decorators from sync or async function definitions."""
         for dec in node.decorator_list:
             if not isinstance(dec, ast.Call):
                 continue
@@ -150,7 +160,10 @@ class FastAPIASTVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def extract_routes_from_file(file_path: str | Path) -> tuple[list[RouteItem], bool]:
+def extract_routes_from_file(
+    file_path: str | Path,
+    base_dir: str | Path | None = None,
+) -> tuple[list[RouteItem], bool]:
     """Parse a single Python file and extract declared routes and debug status."""
     path = Path(file_path)
     if not path.exists() or path.suffix != ".py":
@@ -162,7 +175,14 @@ def extract_routes_from_file(file_path: str | Path) -> tuple[list[RouteItem], bo
     except SyntaxError:
         return [], False
 
-    visitor = FastAPIASTVisitor(file_path=path.name)
+    rel_file = path.name
+    if base_dir is not None:
+        try:
+            rel_file = path.resolve().relative_to(Path(base_dir).resolve()).as_posix()
+        except ValueError:
+            rel_file = path.name
+
+    visitor = FastAPIASTVisitor(file_path=rel_file)
     visitor.visit(tree)
     return visitor.routes, visitor.debug_mode_enabled
 
@@ -179,7 +199,7 @@ def extract_routes_from_project(project_dir: str | Path) -> list[RouteItem]:
             for part in py_file.relative_to(root).parts
         ):
             continue
-        routes, _ = extract_routes_from_file(py_file)
+        routes, _ = extract_routes_from_file(py_file, base_dir=root)
         all_routes.extend(routes)
 
     # Sort deterministically by route_template and method

@@ -33,6 +33,7 @@ from app.llm.provider import LLMProvider
 from app.llm.providers.mock_provider import MockLLMProvider
 from app.security.http_client import (
     NonDestructivePolicyViolationError,
+    RequestCeilingExceededError,
     ScopeLockedHttpClient,
     is_method_prohibited,
 )
@@ -208,6 +209,63 @@ class AttackerAgent:
         all_tests.append(test_case)
         return test_case
 
+    async def _record_budget_skip(
+        self,
+        *,
+        scan_id: str,
+        category: str,
+        route_template: str,
+        method: str,
+        principal_id: str | None,
+        target_path: str,
+        headers: dict[str, str] | None = None,
+        reason: str,
+        all_tests: list[TestCaseRecord],
+    ) -> TestCaseRecord:
+        logger.warning(
+            "Skipping test case due to request budget ceiling: %s %s (%s)",
+            method,
+            route_template,
+            reason,
+            extra={
+                "event": "scan.attacker.test_skipped_budget",
+                "method": method,
+                "route_template": route_template,
+                "reason": reason,
+            },
+        )
+        test_case = TestCaseRecord(
+            scan_id=scan_id,
+            category=category,
+            route_template=route_template,
+            method=method,
+            principal_id=principal_id,
+            request={
+                "method": method,
+                "url_path": target_path,
+                "headers": headers or {},
+                "body": None,
+                "skipped": True,
+            },
+            response={
+                "status_code": None,
+                "headers": {},
+                "body": "",
+                "skipped": True,
+            },
+            oracle_result={
+                "fired": False,
+                "rule_id": "BUDGET_SKIP",
+                "rationale": reason,
+            },
+            status="skipped_budget",
+            skip_reason=reason,
+        )
+        await self._test_case_repo.save(test_case)
+        all_tests.append(test_case)
+        await self._emit(scan_id, "warning", f"Request ceiling reached: {reason}", refs={"test_case_id": test_case.id})
+        return test_case
+
     async def _record_execution_error(
         self,
         *,
@@ -298,6 +356,7 @@ class AttackerAgent:
 
         known_templates = [r.route_template for r in context.routes]
 
+        budget_exhausted = False
         async with ScopeLockedHttpClient(
             base_url=target_handle.base_url,
             rate_limit_rps=self._rate_limit_rps,
@@ -310,21 +369,24 @@ class AttackerAgent:
             bola_routes = [
                 r for r in context.routes
                 if "{" in r.route_template
-                and ("doc" in r.route_template or "{id}" in r.route_template or "{item_id}" in r.route_template or "{resource_id}" in r.route_template)
+                and any(k in r.route_template for k in ("doc", "note", "order", "post", "account", "ticket", "record", "{id}", "{item_id}", "{resource_id}"))
                 and not r.route_template.endswith("/{user_id}")
             ]
 
             for route in bola_routes:
+                if budget_exhausted:
+                    break
                 if cancellation_token and cancellation_token.is_set():
                     logger.info("AttackerAgent stopped: cancellation requested")
                     break
                 norm_template = route.route_template
                 method = route.method if route.method in ("GET", "HEAD") else "GET"
+                is_int_id = any(p.get("type") in ("integer", "int") for p in getattr(route, "path_params", []))
                 # Target path: Alice requests Bob's document / object
                 target_path = resolve_path_template(
                     norm_template,
                     target_owner=bob.user_id,
-                    default_id="doc_bob_02",
+                    default_id="2" if is_int_id else "doc_bob_02",
                 )
                 req_headers = {"Authorization": alice.token}
 
@@ -362,6 +424,20 @@ class AttackerAgent:
                     continue
                 except (asyncio.CancelledError, KeyboardInterrupt):
                     raise
+                except RequestCeilingExceededError as exc:
+                    await self._record_budget_skip(
+                        scan_id=context.scan_id,
+                        category=BOLAOracle.CATEGORY,
+                        route_template=norm_template,
+                        method=method,
+                        principal_id=alice.user_id,
+                        target_path=target_path,
+                        headers=req_headers,
+                        reason=str(exc),
+                        all_tests=all_tests,
+                    )
+                    budget_exhausted = True
+                    break
                 except Exception as exc:
                     await self._record_execution_error(
                         scan_id=context.scan_id,
@@ -449,6 +525,8 @@ class AttackerAgent:
             ]
 
             for route in mass_assign_routes:
+                if budget_exhausted:
+                    break
                 if cancellation_token and cancellation_token.is_set():
                     logger.info("AttackerAgent stopped: cancellation requested")
                     break
@@ -511,6 +589,20 @@ class AttackerAgent:
                     continue
                 except (asyncio.CancelledError, KeyboardInterrupt):
                     raise
+                except RequestCeilingExceededError as exc:
+                    await self._record_budget_skip(
+                        scan_id=context.scan_id,
+                        category=BOPLAMassAssignOracle.CATEGORY,
+                        route_template=norm_template,
+                        method=method,
+                        principal_id=alice.user_id,
+                        target_path=target_path,
+                        headers=req_headers,
+                        reason=str(exc),
+                        all_tests=all_tests,
+                    )
+                    budget_exhausted = True
+                    break
                 except Exception as exc:
                     await self._record_execution_error(
                         scan_id=context.scan_id,
@@ -609,6 +701,8 @@ class AttackerAgent:
                 misconfig_targets.append(("/debug/config", "GET", None))
 
             for endpoint_path, method, route_item in misconfig_targets:
+                if budget_exhausted:
+                    break
                 if cancellation_token and cancellation_token.is_set():
                     logger.info("AttackerAgent stopped: cancellation requested")
                     break
@@ -829,6 +923,8 @@ class AttackerAgent:
                 and r.method in ("GET", "POST", "PUT", "DELETE")
             ]
             for route in bfla_routes:
+                if budget_exhausted:
+                    break
                 if cancellation_token and cancellation_token.is_set():
                     logger.info("AttackerAgent stopped: cancellation requested")
                     break
@@ -971,6 +1067,8 @@ class AttackerAgent:
                 )
 
             for route in traversal_routes:
+                if budget_exhausted:
+                    break
                 if cancellation_token and cancellation_token.is_set():
                     logger.info("AttackerAgent stopped: cancellation requested")
                     break
@@ -1103,6 +1201,8 @@ class AttackerAgent:
                 if r.method == "GET" and any(kw in r.route_template.lower() for kw in ("search", "find", "query", "filter"))
             ]
             for route in sqli_routes:
+                if budget_exhausted:
+                    break
                 if cancellation_token and cancellation_token.is_set():
                     raise asyncio.CancelledError("Attacker execution cancelled")
                 norm_template = route.route_template
@@ -1222,6 +1322,7 @@ class AttackerAgent:
 
         executed_tests = [tc for tc in all_tests if tc.status == "executed"]
         skipped_policy_tests = [tc for tc in all_tests if tc.status == "skipped_policy"]
+        skipped_budget_tests = [tc for tc in all_tests if tc.status == "skipped_budget"]
         failed_error_tests = [tc for tc in all_tests if tc.status == "failed_error"]
 
         return AttackerScanResult(
@@ -1230,10 +1331,14 @@ class AttackerAgent:
             test_cases=all_tests,
             findings=candidate_findings,
             counters={
+                "routes_discovered": len(context.routes),
                 "tests_generated": len(all_tests),
                 "tests_executed": len(executed_tests),
                 "tests_skipped_policy": len(skipped_policy_tests),
+                "tests_skipped_budget": len(skipped_budget_tests),
                 "tests_failed_error": len(failed_error_tests),
                 "candidates": len(candidate_findings),
+                "requests_sent": client.request_count,
+                "request_budget_limit": client.max_requests,
             },
         )

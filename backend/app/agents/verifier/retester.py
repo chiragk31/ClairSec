@@ -48,6 +48,7 @@ class OriginalExploitRetester:
         *,
         finding: EvaluatedFinding,
         target_handle: TargetHandle,
+        principals: list[Any] | None = None,
     ) -> OriginalExploitResult:
         """
         Re-run the original exploit against the target handle and evaluate the platform oracle.
@@ -59,18 +60,37 @@ class OriginalExploitRetester:
         # Fetch original test case evidence if available
         headers: dict[str, str] = {}
         body: Any = None
+        params: dict[str, Any] | None = None
         oracle_evidence: dict[str, Any] = {}
+        tc_principal_id: str | None = getattr(finding, "principal_id", None)
 
         if finding.evidence_ids:
             try:
                 tc = await self._test_case_repo.get_by_id(finding.evidence_ids[0])
                 if tc:
-                    headers = tc.request.get("headers") or {}
+                    headers = dict(tc.request.get("headers") or {})
                     body = tc.request.get("body")
+                    params = tc.request.get("params")
                     url_path = tc.request.get("url_path", "/")
                     oracle_evidence = tc.oracle_result.get("evidence") or {}
+                    if not tc_principal_id:
+                        tc_principal_id = tc.principal_id
             except Exception as exc:
                 logger.debug("Could not fetch test case %s: %s", finding.evidence_ids[0], exc)
+
+        # Resolve redacted Authorization header from live principals if available
+        auth_val = headers.get("Authorization") or headers.get("authorization") or ""
+        if principals and ("<redacted" in auth_val.lower() or (not auth_val and tc_principal_id)):
+            matched = None
+            if tc_principal_id:
+                matched = next(
+                    (p for p in principals if getattr(p, "user_id", None) == tc_principal_id or getattr(p, "username", None) == tc_principal_id),
+                    None,
+                )
+            if matched is None:
+                matched = next((p for p in principals if not getattr(p, "is_admin", False)), principals[0])
+            if matched and getattr(matched, "token", None):
+                headers["Authorization"] = matched.token
 
         # Fallbacks for known routes if url_path had unpopulated template params
         if "{" in url_path or url_path == "/":
@@ -97,6 +117,7 @@ class OriginalExploitRetester:
                     url=url_path,
                     headers=headers,
                     json=body if isinstance(body, (dict, list)) else None,
+                    params=params if isinstance(params, dict) else None,
                 )
                 exchange = {
                     "request": capture_request_evidence(

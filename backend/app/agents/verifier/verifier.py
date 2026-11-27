@@ -287,6 +287,7 @@ class VerifierAgent:
         project: Any | None = None,
         functional_baseline: SmokeBaseline | None = None,
         scan_fixed_routes: list[tuple[str, str]] | None = None,
+        principals: list[Any] | None = None,
     ) -> VerificationRecord:
         """
         Verify a single patched finding against the rebuilt target:
@@ -352,6 +353,7 @@ class VerifierAgent:
             orig_exploit_res = await self._retester.retest(
                 finding=finding,
                 target_handle=handle,
+                principals=principals,
             )
 
             # If the patch failed to stop the exploit, state is UNRESOLVED
@@ -490,6 +492,7 @@ class VerifierAgent:
         emitter: Any = None,
         cancellation_token: asyncio.Event | None = None,
         functional_baseline: SmokeBaseline | None = None,
+        principals: list[Any] | None = None,
     ) -> VerificationScanSummary:
         """
         Verify all findings and patches in a scan run.
@@ -615,12 +618,10 @@ class VerifierAgent:
                     return VerificationScanSummary(
                         scan_id=scan_id,
                         records=records,
-                        total_findings=len(confirmed_findings),
-                        total_fixed=0,
-                        total_regressed=0,
-                        total_unresolved=0,
-                        total_unverified=len(records),
-                        duration_s=time.perf_counter() - t0,
+                        fixed_count=0,
+                        regressed_count=0,
+                        unresolved_count=0,
+                        unverified_count=len(records),
                     )
 
         try:
@@ -666,6 +667,7 @@ class VerifierAgent:
                     project=project,
                     functional_baseline=functional_baseline,
                     scan_fixed_routes=[(f.route_template, f.method) for f in findings],
+                    principals=principals,
                 )
                 records.append(record)
 

@@ -82,16 +82,33 @@ async def discover_and_provision_principals(
     # 2. If target_handle is active, attempt login against common endpoints
     if target_handle is not None and getattr(target_handle, "base_url", None):
         base_url = target_handle.base_url.rstrip("/")
-        login_endpoints = ["/auth/login", "/login", "/api/login", "/token", "/api/auth/login"]
+        login_endpoints = [
+            "/auth/login",
+            "/login",
+            "/api/login",
+            "/token",
+            "/auth/token",
+            "/api/auth/token",
+            "/api/auth/login",
+            "/users/login",
+        ]
         active_login_url: str | None = None
+        use_form_encoding = False
 
         async with httpx.AsyncClient(timeout=3.0) as client:
             for ep in login_endpoints:
                 try:
                     resp = await client.post(f"{base_url}{ep}", json={"username": "probe", "password": "probe"})
-                    if resp.status_code in (200, 400, 401, 422):
+                    if resp.status_code in (200, 400, 401):
                         active_login_url = ep
                         break
+                    if resp.status_code == 422:
+                        # FastAPI OAuth2PasswordRequestForm expects form-encoded data
+                        form_resp = await client.post(f"{base_url}{ep}", data={"username": "probe", "password": "probe"})
+                        if form_resp.status_code in (200, 400, 401):
+                            active_login_url = ep
+                            use_form_encoding = True
+                            break
                 except Exception:
                     continue
 
@@ -103,10 +120,16 @@ async def discover_and_provision_principals(
                     if not u or not p:
                         continue
                     try:
-                        resp = await client.post(
-                            f"{base_url}{active_login_url}",
-                            json={"username": u, "password": p},
-                        )
+                        if use_form_encoding:
+                            resp = await client.post(
+                                f"{base_url}{active_login_url}",
+                                data={"username": u, "password": p},
+                            )
+                        else:
+                            resp = await client.post(
+                                f"{base_url}{active_login_url}",
+                                json={"username": u, "password": p},
+                            )
                         if resp.status_code == 200:
                             res_json = resp.json()
                             token_str = (

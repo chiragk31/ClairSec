@@ -334,4 +334,5 @@ def test_validator_entrypoint_candidates_logging(tmp_path: Path, caplog):
     events = [getattr(r, "event", None) for r in val_records]
     assert "entrypoint.not_found" in events
     not_found_rec = next(r for r in val_records if getattr(r, "event", None) == "entrypoint.not_found")
-    assert "helper.py" in not_found_rec.message or "utils.py" in not_found_rec.message
+    assert "no_app_project" in not_found_rec.message
+    assert "2 Python file(s)" in not_found_rec.message

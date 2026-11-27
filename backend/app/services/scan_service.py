@@ -441,12 +441,14 @@ class ScanService:
             attacker_elapsed = time.monotonic() - stage_start
             executed_count = len([tc for tc in attacker_res.test_cases if getattr(tc, "status", "executed") == "executed"])
             skipped_policy_count = len([tc for tc in attacker_res.test_cases if getattr(tc, "status", "executed") == "skipped_policy"])
+            skipped_budget_count = len([tc for tc in attacker_res.test_cases if getattr(tc, "status", "executed") == "skipped_budget"])
             failed_error_count = len([tc for tc in attacker_res.test_cases if getattr(tc, "status", "executed") == "failed_error"])
             generated_count = len(attacker_res.test_cases)
 
             scan.counters["tests_generated"] = generated_count
             scan.counters["tests_executed"] = executed_count
             scan.counters["tests_skipped_policy"] = skipped_policy_count
+            scan.counters["tests_skipped_budget"] = skipped_budget_count
             scan.counters["tests_failed_error"] = failed_error_count
             scan.counters["candidates"] = len(attacker_res.findings)
             scan.stage_durations["attacker"] = round(attacker_elapsed, 3)
@@ -668,6 +670,7 @@ class ScanService:
                 project=project,
                 functional_baseline=functional_baseline,
                 cancellation_token=token,
+                principals=context.principals,
             )
             verifier_elapsed = time.monotonic() - stage_start
             scan.counters["fixes_verified"] = ver_summary.fixed_count
@@ -705,8 +708,25 @@ class ScanService:
 
             # ── 7. Complete Scan Record ───────────────────────────────
             set_log_context(stage="completed")
-            scan.state = "completed"
-            scan.stage = "completed"
+            limited_or_inconclusive = (
+                eval_res.confirmed_count == 0
+                and (
+                    (generated_count > 0 and executed_count == 0)
+                    or (failed_error_count > executed_count)
+                    or (skipped_budget_count > executed_count)
+                )
+            )
+            if limited_or_inconclusive:
+                scan.state = "partial"
+                scan.stage = "completed"
+                scan.terminal_reason = (
+                    "inconclusive_errors"
+                    if failed_error_count > executed_count or (generated_count > 0 and executed_count == 0)
+                    else "limited_coverage_budget"
+                )
+            else:
+                scan.state = "completed"
+                scan.stage = "completed"
             scan.ended_at = datetime.now(timezone.utc)
             scan.findings_confirmed = eval_res.confirmed_count
             scan.counters.update({
@@ -714,6 +734,7 @@ class ScanService:
                 "tests_generated": generated_count,
                 "tests_executed": executed_count,
                 "tests_skipped_policy": skipped_policy_count,
+                "tests_skipped_budget": skipped_budget_count,
                 "tests_failed_error": failed_error_count,
                 "candidates": len(attacker_res.findings),
                 "confirmed": eval_res.confirmed_count,
@@ -897,6 +918,8 @@ class ScanService:
                     "applied": p.applied,
                     "applyError": p.apply_error,
                     "apply_error": p.apply_error,
+                    "noPatchReason": getattr(p, "no_patch_reason", None) or p.apply_error,
+                    "no_patch_reason": getattr(p, "no_patch_reason", None) or p.apply_error,
                     "files": [
                         {"path": f.path, "diff": f.diff} for f in p.files
                     ],

@@ -89,7 +89,7 @@ class BuilderAgent:
         ast_routes: list[RouteItem] = []
         for py_file in sorted(allowed_files):
             from app.agents.builder.ast_extractor import extract_routes_from_file
-            routes, _ = extract_routes_from_file(py_file)
+            routes, _ = extract_routes_from_file(py_file, base_dir=root)
             ast_routes.extend(routes)
 
         route_map: dict[tuple[str, str], RouteItem] = {
@@ -169,18 +169,30 @@ class BuilderAgent:
 
         enforce_quarantine_discipline(llm_req)
 
-        # Execute completion
-        resp = await self._provider.complete(request=llm_req)
+        # Execute completion with graceful degradation on provider failure
+        resp = None
+        try:
+            resp = await self._provider.complete(request=llm_req)
+            # Record call in ledger
+            await self._ledger.record_call(
+                request=llm_req,
+                response=resp,
+                injection_detected=injection_detected,
+            )
+        except Exception as exc:
+            if self._emitter:
+                try:
+                    await self._emitter(
+                        scan_id,
+                        "builder",
+                        "warning",
+                        f"Builder LLM semantic extraction failed ({exc}); using AST + OpenAPI routes",
+                    )
+                except Exception:
+                    pass
 
-        # Record call in ledger
-        await self._ledger.record_call(
-            request=llm_req,
-            response=resp,
-            injection_detected=injection_detected,
-        )
-
-        # Graceful degradation: if response is malformed, retain deterministic AST attributes
-        if resp.parsed and isinstance(resp.parsed, RouteSemanticBatch):
+        # Graceful degradation: if response is malformed or failed, retain deterministic AST attributes
+        if resp and resp.parsed and isinstance(resp.parsed, RouteSemanticBatch):
             for semantic_item in resp.parsed.routes:
                 key = (semantic_item.route_template, semantic_item.method)
                 if key in route_map:
