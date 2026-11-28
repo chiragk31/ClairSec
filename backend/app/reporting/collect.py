@@ -227,10 +227,69 @@ def executive_summary(d: dict[str, Any]) -> list[str]:
     else:
         first = (f"ClairSec ran {tests} real attacks against a sealed copy of {d['project']['name']} and "
                  f"proved {n_conf} vulnerabilit{'y' if n_conf == 1 else 'ies'} with captured evidence.")
-    second = (f"{n_fixed} of {n_conf} were fixed and the fix was re-tested: the attack no longer works and "
-              "the app still behaves as before." if n_conf else
-              "No fixes were needed for the attacks that were run.")
+    second = fix_sentence(d["confirmed"]) if n_conf else "No fixes were needed for the attacks that were run."
     third = (f"Security score: {p.get('before')} ({p.get('grade_before')}) before fixes, "
              f"{p.get('after')} ({p.get('grade_after')}) after verified fixes."
              if p.get("before") is not None else "A security score was not computed for this scan.")
     return [first, second, third]
+
+
+_VERIFIED_CLAIM = "the attack no longer works and the app still behaves as before."
+
+
+def _remediation_state(item: dict[str, Any]) -> str:
+    """One of fixed / unresolved / regressed / unverified / untested / no_patch."""
+    outcome = (item.get("verification") or {}).get("outcome")
+    if outcome in ("fixed", "unresolved", "regressed", "unverified"):
+        return outcome
+    patch = item.get("patch")
+    if patch and patch.get("applied"):
+        return "untested"
+    return "no_patch"
+
+
+def fix_sentence(confirmed: list[dict[str, Any]]) -> str:
+    """
+    Truthful, grammatical statement of remediation for the proven findings.
+    Only verification outcome "fixed" (exploit blocked AND functional checks
+    passed) is called a verified fix; every other state is named for what it is.
+    """
+    n = len(confirmed)
+    states = [_remediation_state(c) for c in confirmed]
+    n_fixed = states.count("fixed")
+    noun = "vulnerability" if n == 1 else "vulnerabilities"
+
+    if n_fixed == 0:
+        if n == 1:
+            head = "The proven vulnerability does not have a verified fix yet."
+        else:
+            head = f"None of the {n} proven {noun} has a verified fix yet."
+    elif n_fixed == n:
+        if n == 1:
+            head = f"The proven vulnerability has a verified fix: {_VERIFIED_CLAIM}"
+        elif n == 2:
+            head = f"Both proven vulnerabilities have a verified fix: {_VERIFIED_CLAIM}"
+        else:
+            head = f"All {n} proven vulnerabilities have a verified fix: {_VERIFIED_CLAIM}"
+    else:
+        verb = "has" if n_fixed == 1 else "have"
+        head = f"{n_fixed} of {n} proven {noun} {verb} a verified fix: {_VERIFIED_CLAIM}"
+
+    def _count(state: str, one: str, many: str) -> str | None:
+        k = states.count(state)
+        if not k:
+            return None
+        return f"{k} {one if k == 1 else many}"
+
+    rest = [x for x in (
+        _count("unresolved", "fix was applied but the attack still worked",
+               "fixes were applied but the attack still worked"),
+        _count("regressed", "fix stopped the attack but broke existing behaviour",
+               "fixes stopped the attack but broke existing behaviour"),
+        _count("unverified", "fix could not be verified", "fixes could not be verified"),
+        _count("untested", "fix was applied but not re-tested", "fixes were applied but not re-tested"),
+        _count("no_patch", "has no applied patch", "have no applied patch"),
+    ) if x]
+    if not rest:
+        return head
+    return f"{head} Of the rest: {'; '.join(rest)}."

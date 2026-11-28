@@ -163,3 +163,81 @@ async def test_pdf_report_is_printed_from_html(tmp_path, monkeypatch):
     pdf = Path(rec["files"]["pdf"])
     assert pdf.read_bytes()[:5] == b"%PDF-" and pdf.stat().st_size > 1000, rec.get("pdf_note")
     assert "html" in rec["files"]
+
+
+async def _summary_report(tmp_path, monkeypatch, outcomes):
+    """Build a report for len(outcomes) confirmed findings. Each outcome is a
+    verification outcome string, "no_patch" (no applied patch) or "untested"
+    (patch applied, never re-tested)."""
+    from mongomock_motor import AsyncMongoMockClient
+
+    from app.reporting.service import generate_report
+
+    monkeypatch.setattr(settings, "workspace_root", str(tmp_path))
+    db = AsyncMongoMockClient()["summary"]
+    await db.projects.insert_one({"id": "p", "name": "Music App", "origin": "user_project"})
+    await db.scans.insert_one({"id": "s", "project_id": "p", "state": "completed", "mode": "live",
+                               "posture": {"before": 82, "after": 82, "grade_before": "B", "grade_after": "B"}})
+    for i, outcome in enumerate(outcomes):
+        await db.test_cases.insert_one({
+            "id": f"t{i}", "scan_id": "s", "category": "PATH_TRAVERSAL", "route_template": f"/files{i}/{{f}}",
+            "method": "GET", "request": {"method": "GET", "url_path": f"/files{i}/x", "headers": {}},
+            "response": {"status": 200, "body": "from fastapi import"},
+            "oracle_result": {"fired": True, "rule_id": "R", "rationale": "leak"},
+            "status": "executed", "kind": "attack",
+        })
+        await db.findings.insert_one({
+            "id": f"f{i}", "scan_id": "s", "project_id": "p", "title": f"Traversal {i}",
+            "category": "PATH_TRAVERSAL", "cwe": ["CWE-22"], "route_template": f"/files{i}/{{f}}",
+            "method": "GET", "status": "confirmed", "description": "d", "impact": "i",
+            "runtime_confirmed": True, "oracle_rule_id": "R", "evidence_ids": [f"t{i}"],
+            "cvss": {"base_score": 7.5, "severity": "HIGH", "vector_string": "CVSS:3.1/AV:N"},
+            "confidence": {"inputs": {"oracle_fired": True, "reproduced_n_times": 1}, "score": 1.0},
+        })
+        if outcome == "no_patch":
+            await db.patches.insert_one({"id": f"p{i}", "scan_id": "s", "finding_id": f"f{i}",
+                                         "applied": False, "files": []})
+            continue
+        await db.patches.insert_one({"id": f"p{i}", "scan_id": "s", "finding_id": f"f{i}",
+                                     "applied": True, "files": []})
+        if outcome != "untested":
+            await db.verification_results.insert_one({"id": f"v{i}", "scan_id": "s", "finding_id": f"f{i}",
+                                                      "outcome": outcome})
+    rec = await generate_report(db, "s", ["html", "md"])
+    html = Path(rec["files"]["html"]).read_text(encoding="utf-8")
+    md = Path(rec["files"]["md"]).read_text(encoding="utf-8")
+    return html, md
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcomes,expected,forbidden", [
+    (["unresolved", "no_patch"],
+     ["None of the 2 proven vulnerabilities has a verified fix yet.",
+      "1 fix was applied but the attack still worked", "1 has no applied patch"],
+     ["0 of 2", "were fixed"]),
+    (["fixed", "unresolved"],
+     ["1 of 2 proven vulnerabilities has a verified fix: the attack no longer works and the app still behaves as before.",
+      "1 fix was applied but the attack still worked"],
+     ["were fixed"]),
+    (["fixed", "fixed", "regressed"],
+     ["2 of 3 proven vulnerabilities have a verified fix", "1 fix stopped the attack but broke existing behaviour"],
+     []),
+    (["fixed", "fixed"],
+     ["Both proven vulnerabilities have a verified fix: the attack no longer works and the app still behaves as before."],
+     ["None of", "still worked"]),
+    (["fixed"],
+     ["The proven vulnerability has a verified fix"], ["1 of 1 proven"]),
+    (["fixed", "fixed", "fixed"],
+     ["All 3 proven vulnerabilities have a verified fix"], ["None of"]),
+    (["unverified", "untested"],
+     ["None of the 2 proven vulnerabilities has a verified fix yet.",
+      "1 fix could not be verified", "1 fix was applied but not re-tested"],
+     []),
+])
+async def test_executive_summary_fix_sentence_is_truthful(tmp_path, monkeypatch, outcomes, expected, forbidden):
+    html, md = await _summary_report(tmp_path, monkeypatch, outcomes)
+    for text in (html, md):
+        for e in expected:
+            assert e in text, (e, outcomes)
+        for bad in forbidden:
+            assert bad not in text, (bad, outcomes)
