@@ -171,6 +171,28 @@ def _default_cvss_for_category(category: str, evidence: EvaluatorEvidence) -> Cv
     )
 
 
+def _source_locations(candidate: CandidateFinding, routes: list[Any] | None) -> list[dict[str, Any]]:
+    """
+    Handler location from the Builder's AST route table (metadata only: file and
+    line range; the Evaluator never reads source). Used by the Fixer and the UI.
+    """
+    for r in routes or []:
+        if (
+            getattr(r, "route_template", None) == candidate.route_template
+            and str(getattr(r, "method", "")).upper() == str(candidate.method).upper()
+            and getattr(r, "source_file", None)
+        ):
+            start, end = (tuple(r.source_line_range) + (0, 0))[:2] if r.source_line_range else (0, 0)
+            return [{
+                "file": r.source_file,
+                "line_start": int(start or 1),
+                "line_end": int(end or start or 1),
+                "handler": getattr(r, "handler_name", None),
+                "source": "builder_route_table",
+            }]
+    return []
+
+
 class EvaluatorAgent:
     """
     Evaluates candidate security findings independently from the Attacker Agent.
@@ -201,6 +223,7 @@ class EvaluatorAgent:
         scan_id: str,
         existing_confirmed: list[EvaluatedFinding] | None = None,
         principals: list[TestPrincipal] | None = None,
+        routes: list[Any] | None = None,
     ) -> EvaluatedFinding:
         """
         Adjudicate a single CandidateFinding through the full evaluation pipeline:
@@ -444,6 +467,7 @@ class EvaluatorAgent:
             cvss=cvss_result,
             confidence=conf_result,
             evidence_ids=all_evidence_ids,
+            source_locations=_source_locations(candidate, routes),
             reproduction_summary=f"Reproduced on {target_handle.base_url}: {rep_res.oracle_result.get('rationale', '')}",
             status=EvaluationStatus.CONFIRMED,
             status_reason="reproduced_and_verified",
@@ -488,6 +512,7 @@ class EvaluatorAgent:
                 scan_id=scan_id,
                 existing_confirmed=confirmed_list,
                 principals=principals,
+                routes=getattr(context, "routes", None),
             )
             evaluated_findings.append(finding)
 

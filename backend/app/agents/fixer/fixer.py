@@ -21,6 +21,15 @@ import uuid
 from app.llm.factory import is_offline_provider
 from app.agents.builder.schemas import AgentContext
 from app.agents.evaluator.schemas import EvaluatedFinding
+from app.agents.fixer.fix_context import (
+    build_fix_context,
+    check_on_target,
+    error_guidance,
+    is_repairable,
+    remediation_hint,
+    render_evidence,
+    render_excerpts,
+)
 from app.agents.fixer.patch_engine import PatchEngine
 from app.agents.fixer.repository import PatchRepository
 from app.agents.fixer.schemas import (
@@ -33,7 +42,8 @@ from app.agents.fixer.schemas import (
 )
 from app.isolation.workspace import WorkspaceManager
 from app.llm.accounting import LLMCallLedger
-from app.llm.models import AgentName, LLMRequest, Message, TrustLevel
+from app.llm.models import AgentName, CallBudget, LLMRequest, Message, TrustLevel, Untrusted
+from app.llm.quarantine import wrap_quarantined
 from app.llm.prompts.registry import PromptRegistry
 from app.llm.provider import LLMProvider
 from app.llm.providers.mock_provider import MockLLMProvider
@@ -109,6 +119,46 @@ _CANONICAL_DIFFS = {
 }
 
 
+_GENERATE_VERSION = "v2"
+_REPAIR_VERSION = "v1"
+# Exactly one repair round after a repairable validation failure (each call
+# still runs under its own CallBudget).
+MAX_REPAIR_ROUNDS = 1
+_SOURCE_READ_CAP = 512 * 1024
+
+
+def _read_sources(mod_root: Path, inventory_files: set[str]) -> dict[str, str]:
+    """Inventory files' current text, keyed by normalised relative path."""
+    out: dict[str, str] = {}
+    root = mod_root.resolve()
+    for rel in sorted(inventory_files):
+        norm = rel.replace("\\", "/").lstrip("/")
+        path = root / norm
+        try:
+            if path.is_symlink():
+                continue
+            resolved = path.resolve()
+            if not resolved.is_relative_to(root) or not resolved.is_file():
+                continue
+            if resolved.stat().st_size > _SOURCE_READ_CAP:
+                continue
+            out[norm] = resolved.read_text(encoding="utf-8")
+        except Exception as exc:
+            logger.debug("Fixer could not read %s: %s", rel, exc)
+    return out
+
+
+def _oracle_rationale(finding: EvaluatedFinding) -> str:
+    summary = finding.reproduction_summary or ""
+    if ": " in summary:
+        summary = summary.split(": ", 1)[1]
+    return (summary or "not recorded")[:500]
+
+
+def _reason_code(error: str) -> str:
+    return error.split(":", 1)[0].strip() or "patch_rejected"
+
+
 class FixerAgent:
     """
     Generates, validates, and applies unified diff patches to modified_workspace/.
@@ -122,6 +172,7 @@ class FixerAgent:
         workspace_manager: WorkspaceManager | None = None,
         prompt_registry: PromptRegistry | None = None,
         emitter: Any = None,
+        test_case_repo: Any = None,
     ) -> None:
         self._provider = provider or MockLLMProvider()
         self._patch_repo = patch_repo or PatchRepository()
@@ -129,6 +180,7 @@ class FixerAgent:
         self._prompt_registry = prompt_registry or PromptRegistry()
         self._ledger = LLMCallLedger()
         self._emitter = emitter
+        self._test_case_repo = test_case_repo
 
     async def fix_finding(
         self,
@@ -141,28 +193,27 @@ class FixerAgent:
     ) -> PatchRecord:
         """
         Produce and apply a unified diff patch for a confirmed finding:
-        1. Resolve target source file from workspace inventory.
+        1. Locate the vulnerable handler / config code from the Builder route table.
         2. Detect hallucinated paths without crashing.
         3. Ensure modified_workspace exists (isolated from scan_workspace).
-        4. Generate unified diff proposal.
-        5. Validate (path containment C2.1, C2.2, C2.4; diff size cap T8; AST parse T8).
-        6. Apply patch atomically to modified_workspace/.
-        7. Persist PatchRecord with validation data.
+        4. Generate a unified diff proposal (canonical offline, or the model with
+           handler excerpts, oracle verdict, reproduced exchange and a category hint).
+        5. Validate (size T8, path containment C2.1/C2.2/C2.4, on-target, AST T8).
+        6. On a repairable validation failure, ask the model once more with the
+           concrete error; then give up with a recorded reason.
+        7. Apply atomically to modified_workspace/ and persist the PatchRecord.
         """
-        # Step 1 & 2: Resolve target source file from Builder inventory ONLY (not finding claims)
         inventory_files: set[str] = {r.source_file for r in context.routes if r.source_file}
 
-        # Determine target file for finding
-        target_file: str | None = None
-        for r in context.routes:
-            if r.route_template == finding.route_template and r.method == finding.method:
-                target_file = r.source_file
-                break
+        if modified_workspace_root is not None:
+            mod_root = Path(modified_workspace_root).resolve()
+        else:
+            mod_root = self._workspace_manager.create_modified_workspace(project_id)
 
-        if not target_file and finding.source_locations:
-            target_file = finding.source_locations[0].get("file")
+        source_by_file = _read_sources(mod_root, inventory_files)
+        fctx = build_fix_context(finding, context, source_by_file)
 
-        # Fallback to main.py if in inventory
+        target_file: str | None = fctx.target_file
         if not target_file:
             if "main.py" in inventory_files:
                 target_file = "main.py"
@@ -170,12 +221,6 @@ class FixerAgent:
                 target_file = sorted(inventory_files)[0]
             else:
                 target_file = "main.py"
-
-        # Initialize workspace
-        if modified_workspace_root is not None:
-            mod_root = Path(modified_workspace_root).resolve()
-        else:
-            mod_root = self._workspace_manager.create_modified_workspace(project_id)
 
         # Check for hallucinated path (target path not in inventory and not on disk)
         if target_file not in inventory_files and not (mod_root / target_file).exists():
@@ -199,75 +244,127 @@ class FixerAgent:
             )
             return await self._patch_repo.create(record)
 
-        # Step 3: Read current target source content from modified_workspace
-        target_abs = (mod_root / target_file).resolve()
-        source_code = ""
-        if target_abs.exists():
-            try:
-                source_code = target_abs.read_text(encoding="utf-8")
-            except Exception as exc:
-                logger.warning("Failed to read %s: %s", target_abs, exc)
+        source_code = source_by_file.get(target_file.replace("\\", "/").lstrip("/"), "")
 
-        # Step 4: Generate patch proposal (Canonical baseline or LLM turn)
+        engine = PatchEngine(modified_root=mod_root, inventory_files=inventory_files)
+
+        def _on_target(rel: str, spans: list[Any]) -> str | None:
+            return check_on_target(fctx, rel, spans)
+
         root_cause = ""
         rationale = ""
         proposed_diff = ""
+        proposed_path = target_file
         llm_call_id: str | None = None
+        prompt_version = "v1.0"
+        no_patch_reason: str | None = None
+        attempts: list[dict[str, Any]] = []
+        applied = False
+        validation = PatchValidation(ast_parsed=False, path_check_passed=False, size_ok=False)
+        stats = DiffStats()
+        apply_error: str | None = None
 
         cat = finding.category.upper()
-        no_patch_reason: str | None = None
-        if cat in _CANONICAL_DIFFS and is_offline_provider(self._provider):
+        offline = is_offline_provider(self._provider)
+        if offline and cat in _CANONICAL_DIFFS:
             canon = _CANONICAL_DIFFS[cat]
             root_cause = canon["root_cause"]
             rationale = canon["rationale"]
             proposed_diff = canon["diff"]
-        elif is_offline_provider(self._provider):
+            applied, validation, stats, _, apply_error = engine.evaluate_and_apply(
+                rel_path=target_file, diff_text=proposed_diff, dry_run=False, on_target_check=_on_target,
+            )
+        elif offline:
             no_patch_reason = (
                 f"Offline/mock provider only has canonical patches for demo fixture categories, "
                 f"not '{finding.category}'. Configure a live AI provider in Settings."
             )
         else:
-            try:
-                prompt_text = self._prompt_registry.get_prompt(
-                    "fixer.generate_patch",
-                    "v1",
+            prompt_version = f"{_GENERATE_VERSION}.0"
+            req_ex, res_ex = await self._load_evidence(finding)
+            excerpts = render_excerpts(fctx, source_by_file)
+            evidence_text = render_evidence(req_ex, res_ex)
+            hint = remediation_hint(cat)
+
+            untrusted = (
+                f"{excerpts}\n\n--- REPRODUCED ATTACK (redacted) ---\n{evidence_text}\n\n"
+                f"--- FULL FILE {target_file} (bounded) ---\n{source_code[:16384]}"
+            )
+            block, _, _ = wrap_quarantined(Untrusted(content=untrusted, origin=f"file:{target_file}"))
+            prompt_text = self._prompt_registry.get_prompt(
+                "fixer.generate_patch",
+                _GENERATE_VERSION,
+                category=finding.category,
+                cwe=",".join(finding.cwe),
+                route_template=finding.route_template,
+                method=finding.method,
+                oracle_rule_id=finding.oracle_rule_id or "unknown",
+                oracle_rationale=_oracle_rationale(finding),
+                description=finding.description,
+                remediation_hint=hint,
+                file_path=target_file,
+                untrusted_block=block,
+            )
+            proposal, llm_call_id, no_patch_reason = await self._ask(
+                "fixer.generate_patch", _GENERATE_VERSION, prompt_text, scan_id,
+            )
+
+            attempt = 1
+            while True:
+                kind = "initial" if attempt == 1 else "repair"
+                if proposal is None:
+                    attempts.append({"attempt": attempt, "kind": kind, "path": None,
+                                     "error": no_patch_reason or "patch_generation_failed"})
+                    break
+                root_cause = proposal.root_cause or root_cause
+                rationale = proposal.rationale or rationale
+                proposed_diff = proposal.files[0].diff
+                proposed_path = proposal.files[0].path or target_file
+                applied, validation, stats, _, apply_error = engine.evaluate_and_apply(
+                    rel_path=proposed_path, diff_text=proposed_diff, dry_run=False,
+                    on_target_check=_on_target,
+                )
+                attempts.append({"attempt": attempt, "kind": kind, "path": proposed_path, "error": apply_error})
+                if applied or attempt > MAX_REPAIR_ROUNDS or not is_repairable(apply_error):
+                    break
+
+                # One repair round: the concrete validation error plus the original excerpt.
+                if self._emitter:
+                    try:
+                        await self._emitter(
+                            scan_id, "fixer", "info",
+                            f"Patch for {finding.title} failed validation; asking the model for one corrected attempt",
+                            detail=apply_error or "",
+                            refs={"finding_id": finding.id},
+                        )
+                    except Exception:
+                        pass
+                repair_block, _, _ = wrap_quarantined(Untrusted(content=excerpts, origin=f"file:{target_file}"))
+                repair_text = self._prompt_registry.get_prompt(
+                    "fixer.repair_patch",
+                    _REPAIR_VERSION,
                     category=finding.category,
-                    cwe=",".join(finding.cwe),
                     route_template=finding.route_template,
                     method=finding.method,
-                    description=finding.description,
-                    impact=finding.impact,
+                    oracle_rule_id=finding.oracle_rule_id or "unknown",
+                    validation_error=(apply_error or "")[:600],
+                    error_guidance=error_guidance(apply_error or ""),
+                    remediation_hint=hint,
+                    previous_diff=proposed_diff[:4000],
                     file_path=target_file,
-                    source_code=source_code[:16384],  # bounded excerpt
+                    untrusted_block=repair_block,
                 )
-                req = LLMRequest(
-                    prompt_id="fixer.generate_patch",
-                    prompt_version="v1",
-                    system="You are a security patch generator. Emit valid unified diffs.",
-                    messages=[Message(role="user", content=prompt_text)],
-                    response_schema=FixerProposal,
-                    trust=TrustLevel.QUARANTINED,
-                    scan_id=scan_id,
-                    agent=AgentName.FIXER,
+                proposal, call_id, no_patch_reason = await self._ask(
+                    "fixer.repair_patch", _REPAIR_VERSION, repair_text, scan_id,
                 )
-                resp = await self._provider.complete(request=req)
-                call_rec = await self._ledger.record_call(request=req, response=resp)
-                llm_call_id = call_rec.id
-                if resp.malformed_output:
-                    no_patch_reason = f"LLM returned malformed patch output: {resp.malformed_error or 'schema validation failed'}"
-                elif resp.parsed and isinstance(resp.parsed, FixerProposal):
-                    root_cause = resp.parsed.root_cause
-                    rationale = resp.parsed.rationale
-                    if resp.parsed.files:
-                        proposed_diff = resp.parsed.files[0].diff
-                        target_file = resp.parsed.files[0].path
-                    else:
-                        no_patch_reason = "LLM response did not include any file diffs."
-                else:
-                    no_patch_reason = "LLM response did not contain a valid FixerProposal."
-            except Exception as exc:
-                logger.warning("Fixer LLM call failed: %s", exc)
-                no_patch_reason = f"LLM provider error during patch generation: {exc}"
+                llm_call_id = call_id or llm_call_id
+                attempt += 1
+
+            if not applied and len(attempts) > 1 and attempts[0]["error"]:
+                apply_error = (
+                    f"{_reason_code(attempts[0]['error'])}: repair round also failed "
+                    f"({attempts[-1]['error'] or 'unknown'})"
+                )
 
         if not proposed_diff:
             record = PatchRecord(
@@ -278,38 +375,32 @@ class FixerAgent:
                 diff_stats=DiffStats(),
                 rationale=rationale or "Failed to generate patch proposal",
                 root_cause=root_cause or "Patch generation failure",
-                prompt_version="v1.0",
+                prompt_version=prompt_version,
                 llm_call_id=llm_call_id,
                 applied=False,
                 apply_error="patch_generation_failed",
                 no_patch_reason=no_patch_reason or "patch_generation_failed",
+                attempts=attempts,
                 workspace="modified",
                 validation=PatchValidation(ast_parsed=False, path_check_passed=False, size_ok=False),
             )
             return await self._patch_repo.create(record)
 
-        # Step 5 & 6: Validate and Apply via PatchEngine
-        engine = PatchEngine(modified_root=mod_root, inventory_files=inventory_files)
-        applied, validation, stats, _, apply_error = engine.evaluate_and_apply(
-            rel_path=target_file,
-            diff_text=proposed_diff,
-            dry_run=False,
-        )
-
         record = PatchRecord(
             finding_id=finding.id,
             scan_id=scan_id,
             project_id=project_id,
-            files=[FileDiff(path=target_file, diff=proposed_diff)],
+            files=[FileDiff(path=proposed_path, diff=proposed_diff)],
             diff_stats=stats,
             rationale=rationale,
             root_cause=root_cause,
-            prompt_version="v1.0",
+            prompt_version=prompt_version,
             llm_call_id=llm_call_id,
             applied=applied,
             applied_at=None,
             apply_error=apply_error,
             no_patch_reason=apply_error if not applied else None,
+            attempts=attempts,
             workspace="modified",
             validation=validation,
         )
@@ -319,6 +410,54 @@ class FixerAgent:
             record.applied_at = _now_iso()
 
         return await self._patch_repo.create(record)
+
+    async def _ask(
+        self, prompt_id: str, version: str, prompt_text: str, scan_id: str,
+    ) -> tuple[FixerProposal | None, str | None, str | None]:
+        """One quarantined model call: (proposal with a diff | None, llm_call_id, no_patch_reason)."""
+        try:
+            req = LLMRequest(
+                prompt_id=prompt_id,
+                prompt_version=version,
+                system="You are a security patch generator. Emit valid unified diffs.",
+                messages=[Message(role="user", content=prompt_text)],
+                response_schema=FixerProposal,
+                trust=TrustLevel.QUARANTINED,
+                scan_id=scan_id,
+                agent=AgentName.FIXER,
+                budget=CallBudget(),
+            )
+            resp = await self._provider.complete(request=req)
+            call_rec = await self._ledger.record_call(request=req, response=resp)
+            call_id = call_rec.id
+            if resp.malformed_output:
+                return None, call_id, (
+                    f"LLM returned malformed patch output: {resp.malformed_error or 'schema validation failed'}"
+                )
+            if resp.parsed and isinstance(resp.parsed, FixerProposal):
+                if resp.parsed.files and resp.parsed.files[0].diff.strip():
+                    return resp.parsed, call_id, None
+                return None, call_id, "LLM response did not include any file diffs."
+            return None, call_id, "LLM response did not contain a valid FixerProposal."
+        except Exception as exc:
+            logger.warning("Fixer LLM call failed: %s", exc)
+            return None, None, f"LLM provider error during patch generation: {exc}"
+
+    async def _load_evidence(
+        self, finding: EvaluatedFinding,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """The reproduced (most recent) test case of the finding, when a repository is available."""
+        if self._test_case_repo is None or not finding.evidence_ids:
+            return None, None
+        for tc_id in reversed(finding.evidence_ids):
+            try:
+                tc = await self._test_case_repo.get_by_id(tc_id)
+            except Exception as exc:
+                logger.debug("Could not load test case %s: %s", tc_id, exc)
+                continue
+            if tc is not None:
+                return tc.request, tc.response
+        return None, None
 
     async def fix_scan(
         self,

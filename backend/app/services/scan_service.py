@@ -631,6 +631,7 @@ class ScanService:
                 patch_repo=self._patch_repo,
                 workspace_manager=self._workspace,
                 emitter=event_bus.emit,
+                test_case_repo=test_case_repo,
             )
             fix_res = await fixer.fix_scan(
                 findings=confirmed_findings,

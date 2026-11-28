@@ -29,6 +29,8 @@ class PatchValidation(BaseModel):
     ast_parsed: bool = False
     path_check_passed: bool = False
     size_ok: bool = False
+    # None when no vulnerable location was known (check not applicable).
+    on_target: bool | None = None
 
 
 class DiffStats(BaseModel):
@@ -82,6 +84,9 @@ class PatchRecord(BaseModel):
     applied_at: str | None = None
     apply_error: str | None = None
     no_patch_reason: str | None = None
+    # One entry per model attempt (initial + at most one repair round), recorded
+    # as data: {"attempt", "kind": "initial"|"repair", "path", "error"}.
+    attempts: list[dict] = Field(default_factory=list)
     workspace: str = "modified"
     validation: PatchValidation = Field(default_factory=PatchValidation)
     created_at: str = Field(default_factory=_now_iso)

@@ -12,7 +12,7 @@ import ast
 import logging
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Callable
 
 from app.agents.fixer.schemas import DiffStats, PatchValidation
 
@@ -147,10 +147,18 @@ def validate_path_containment(
     return True, target_abs, ""
 
 
-def apply_hunks_to_content(original_content: str, diff_text: str) -> tuple[str, DiffStats]:
+def apply_hunks_to_content(
+    original_content: str,
+    diff_text: str,
+    touched: list[Any] | None = None,
+) -> tuple[str, DiffStats]:
     """
     Apply unified diff hunks to original file content in memory.
     Pure Python line-by-line application with fuzzy context alignment.
+
+    When ``touched`` is a list, one TouchedSpan per hunk is appended, giving the
+    1-based line range in the ORIGINAL file where the hunk actually aligned
+    (not where its header claimed), with its added and removed lines.
     """
     orig_lines = original_content.splitlines(keepends=False)
     diff_lines = diff_text.splitlines(keepends=False)
@@ -234,6 +242,18 @@ def apply_hunks_to_content(original_content: str, diff_text: str) -> tuple[str, 
                 + "\n".join(expected_old_chunk[:5])
             )
 
+        if touched is not None:
+            from app.agents.fixer.fix_context import TouchedSpan
+
+            orig_start = matched_idx - offset + 1
+            orig_end = orig_start + max(len(expected_old_chunk), 1) - 1
+            touched.append(TouchedSpan(
+                start=orig_start,
+                end=orig_end,
+                added=[h[1:] for h in hunk if h.startswith("+")],
+                removed=[h[1:] for h in hunk if h.startswith("-")],
+            ))
+
         # Splice in the replacement
         result_lines[matched_idx : matched_idx + len(expected_old_chunk)] = replacement_chunk
         offset += len(replacement_chunk) - len(expected_old_chunk)
@@ -260,9 +280,14 @@ class PatchEngine:
         rel_path: str,
         diff_text: str,
         dry_run: bool = False,
+        on_target_check: Callable[[str, list[Any]], str | None] | None = None,
     ) -> tuple[bool, PatchValidation, DiffStats, str | None, str | None]:
         """
         Validate and apply patch to file under modified_root.
+
+        ``on_target_check(rel_path, touched_spans)`` (platform code) may return a
+        rejection reason; it runs after in-memory alignment and before anything is
+        written, so an off-target patch never reaches the workspace.
         Returns:
             (applied: bool, validation: PatchValidation, stats: DiffStats, new_content: str|None, error: str|None)
         """
@@ -326,8 +351,9 @@ class PatchEngine:
             )
 
         # Step 5: Apply hunks in memory
+        touched: list[Any] = []
         try:
-            new_content, stats = apply_hunks_to_content(current_content, diff_text)
+            new_content, stats = apply_hunks_to_content(current_content, diff_text, touched=touched)
         except Exception as exc:
             return (
                 False,
@@ -336,6 +362,14 @@ class PatchEngine:
                 None,
                 f"diff_apply_error: {exc}",
             )
+
+        # Step 5b: On-target check (hunks must land on the vulnerable location)
+        if on_target_check is not None:
+            rel_in_root = target_abs.relative_to(self.modified_root).as_posix()
+            off_target = on_target_check(rel_in_root, touched)
+            validation.on_target = off_target is None
+            if off_target:
+                return False, validation, stats, None, off_target
 
         # Step 6: AST syntax validation on patched source (T8)
         if target_abs.suffix == ".py":
