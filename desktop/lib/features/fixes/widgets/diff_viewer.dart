@@ -58,18 +58,29 @@ class DiffViewer extends StatelessWidget {
               ],
             ),
           ),
-          // Diff body — horizontally scrollable so long lines never wrap
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(minWidth: 600),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (final line in fileDiff.lines) _DiffLineRow(line: line),
-                ],
-              ),
-            ),
+          // Diff body — horizontally scrollable so long lines never wrap.
+          // A horizontal scroll view gives its child unbounded width, so the rows
+          // must not ask for infinite width. IntrinsicWidth sizes the column to the
+          // longest line; the minimum keeps row backgrounds at least panel-wide.
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final minWidth =
+                  constraints.hasBoundedWidth ? constraints.maxWidth : 0.0;
+              return SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minWidth: minWidth),
+                  child: IntrinsicWidth(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (final line in fileDiff.lines) _DiffLineRow(line: line),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            },
           ),
         ],
       ),
@@ -148,8 +159,9 @@ class _DiffLineRow extends StatelessWidget {
       DiffLineKind.context => (Colors.transparent, tokens.textSecondary),
     };
 
+    // Width comes from the parent's stretch; never request infinite width here
+    // (the row lives inside a horizontal scroll view).
     return Container(
-      width: double.infinity,
       color: bg,
       padding: ClairInsets.diffLine,
       child: Text(

@@ -166,10 +166,15 @@ class _FixPane extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
+        // Wrap, not Row + Spacer: the pane can be narrow (split view at ~900px)
+        // and a rigid row overflowed into the content below it.
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: ClairSpacing.md,
+          runSpacing: ClairSpacing.sm,
           children: [
             _PaneTitle(icon: Icons.build_outlined, text: 'Proposed Fix'),
-            const Spacer(),
             RemediationStatusBadge(status: finding.remediationStatus),
           ],
         ),
@@ -183,10 +188,13 @@ class _FixPane extends StatelessWidget {
                 'scan has not reached the fix stage yet.',
           )
         else ...[
-          Row(
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: ClairSpacing.md,
+            runSpacing: ClairSpacing.sm,
             children: [
               DiffStatsChip(stats: p.diffStats),
-              const Spacer(),
               _ValidationBadges(validation: p.validation),
             ],
           ),
@@ -260,8 +268,8 @@ class _ValidationBadges extends StatelessWidget {
           ),
         );
 
-    return Row(
-      mainAxisSize: MainAxisSize.min,
+    return Wrap(
+      runSpacing: ClairSpacing.xs,
       children: [
         chip('Syntax', validation.astParsed),
         chip('Path safe', validation.pathCheckPassed),
@@ -280,10 +288,17 @@ class _PaneTitle extends StatelessWidget {
   Widget build(BuildContext context) {
     final tokens = context.tokens;
     return Row(
+      mainAxisSize: MainAxisSize.min,
       children: [
         Icon(icon, size: 17, color: tokens.textSecondary),
         const SizedBox(width: ClairSpacing.sm),
-        Text(text, style: Theme.of(context).textTheme.headlineLarge),
+        Flexible(
+          child: Text(
+            text,
+            style: Theme.of(context).textTheme.headlineLarge,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
       ],
     );
   }
