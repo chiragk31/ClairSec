@@ -101,6 +101,13 @@ class CvssResult(BaseModel):
     vector_string: str
     base_score: float
     severity: SeverityBand
+    # Where the metric inputs came from (METHODOLOGY.md §4): "model" when the
+    # Evaluator model's closed-enum choices passed the evidence-consistency
+    # gate, "platform_baseline" when the deterministic category baseline was
+    # used (offline provider, no usable model output, or model inputs that
+    # contradicted oracle-proven facts). Defaults keep old records loadable.
+    source: str = "platform_baseline"
+    correction_reason: str | None = None
 
 
 # ─────────────────────────────────────────────────────────────────────────────

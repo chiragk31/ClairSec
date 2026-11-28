@@ -23,6 +23,7 @@ from app.agents.attacker.repository import TestCaseRepository
 from app.agents.attacker.schemas import CandidateFinding, normalize_route_path
 from app.agents.builder.schemas import AgentContext, TestPrincipal
 from app.agents.evaluator.confidence import calculate_confidence
+from app.agents.evaluator.cvss_consistency import correction_reason, find_contradictions
 from app.agents.evaluator.cvss_scorer import calculate_cvss_score
 from app.agents.evaluator.reproducer import TestReproducer
 from app.agents.evaluator.repository import FindingRepository
@@ -347,6 +348,7 @@ class EvaluatorAgent:
         # Step 5: Deterministic Severity (CVSS v3.1) and Structured Confidence
         # Obtain CVSS metric inputs
         cvss_inputs = default_cvss
+        model_inputs: CvssInputs | None = None
         try:
             if not is_offline_provider(self._provider):
                 prompt_text = self._prompt_registry.get_prompt(
@@ -372,12 +374,43 @@ class EvaluatorAgent:
                 )
                 llm_resp = await self._provider.complete(request=llm_req)
                 if llm_resp.parsed and isinstance(llm_resp.parsed, EvaluatorTriageResponse):
-                    cvss_inputs = llm_resp.parsed.cvss_inputs
+                    model_inputs = llm_resp.parsed.cvss_inputs
         except Exception as exc:
             logger.debug("Evaluator LLM triage call failed: %s; using deterministic baseline", exc)
 
+        # Evidence-consistency gate (platform code): the model may choose
+        # metrics, but never ones that contradict what the oracle and the
+        # reproduced request proved. Contradicted inputs are replaced with the
+        # deterministic baseline, derived from the reproduced request.
+        reproduced_req = rep_res.reproduced_request or evidence.request
+        baseline = _default_cvss_for_category(
+            candidate.category, evidence.model_copy(update={"request": reproduced_req or {}})
+        )
+        cvss_source = "platform_baseline"
+        cvss_correction: str | None = None
+        cvss_inputs = baseline
+        if model_inputs is not None:
+            problems = find_contradictions(
+                model_inputs, category=candidate.category, reproduced_request=reproduced_req
+            )
+            if problems:
+                cvss_correction = correction_reason(problems)
+                logger.info("Evaluator CVSS inputs corrected for %s: %s", candidate.category, cvss_correction)
+            else:
+                cvss_inputs = model_inputs
+                cvss_source = "model"
+
         # Platform calculates score and vector (NEVER the model)
-        cvss_result = calculate_cvss_score(cvss_inputs)
+        cvss_result = calculate_cvss_score(cvss_inputs).model_copy(
+            update={"source": cvss_source, "correction_reason": cvss_correction}
+        )
+        if cvss_result.base_score <= 0.0:
+            # Defence in depth: a runtime-confirmed finding never scores 0.0.
+            fallback = _default_cvss_for_category("__generic__", evidence)
+            cvss_result = calculate_cvss_score(fallback).model_copy(update={
+                "source": "platform_baseline",
+                "correction_reason": cvss_correction or "confirmed_finding_scored_zero: generic baseline applied",
+            })
 
         # Calculate structured confidence
         conf_result = calculate_confidence(
@@ -461,6 +494,15 @@ class EvaluatorAgent:
             if finding.status == EvaluationStatus.CONFIRMED:
                 confirmed_count += 1
                 confirmed_list.append(finding)
+                correction = getattr(finding.cvss, "correction_reason", None)
+                if active_emitter and correction:
+                    await active_emitter(
+                        scan_id, "evaluator", "info",
+                        f"Severity for {finding.title} uses the platform baseline: "
+                        f"the model's CVSS inputs contradicted the oracle evidence",
+                        detail=correction,
+                        refs={"finding_id": finding.id},
+                    )
                 if active_emitter:
                     await active_emitter(
                         scan_id, "evaluator", "oracle_fired",

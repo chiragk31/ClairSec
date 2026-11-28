@@ -73,6 +73,26 @@ class ScanNotCancellableError(Exception):
 _HUNK_RE = re.compile(r"^@@\s*-(\d+)(?:,(\d+))?\s+\+\d+(?:,\d+)?\s*@@")
 
 
+def _cvss_payload(finding: Any) -> dict[str, Any]:
+    """
+    Platform-computed CVSS fields for the finding API, including where the
+    metric inputs came from ("model" or "platform_baseline") and, when the
+    evidence-consistency gate replaced the model's inputs, why. Additive keys
+    only; older stored findings without source fields report the defaults.
+    """
+    cvss = getattr(finding, "cvss", None)
+    if cvss is None:
+        return {}
+    sev = getattr(cvss.severity, "value", cvss.severity)
+    return {
+        "baseScore": cvss.base_score,
+        "vector": cvss.vector_string,
+        "severity": str(sev).lower(),
+        "source": getattr(cvss, "source", "platform_baseline"),
+        "correctionReason": getattr(cvss, "correction_reason", None),
+    }
+
+
 def _locations_from_patch(patch: Any) -> list[dict[str, Any]]:
     """
     Derive source locations from a patch's diff hunk headers.
@@ -1058,6 +1078,7 @@ class ScanService:
                 "source_locations": locations,
                 "remediationStatus": remediation_status,
                 "remediation_status": remediation_status,
+                "cvss": _cvss_payload(f),
                 "createdAt": f.created_at,
                 "created_at": f.created_at,
             })
