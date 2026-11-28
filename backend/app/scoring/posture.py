@@ -26,6 +26,15 @@ CVSS_BAND_PENALTIES: dict[str, int] = {
 UNSCORED_BAND = "unscored"
 UNSCORED_PENALTY = 9
 
+# A CONFIRMED finding whose band resolves to none/informational is a
+# contradiction: the oracle fired and the platform reproduced it, so the
+# vulnerability has impact by definition. Upstream, the Evaluator's
+# evidence-consistency gate prevents this; as defence in depth posture never
+# lets such a finding cost 0 points. It is charged the conservative unscored
+# penalty and counted in posture.inputs["contradictory_none_count"]. Its band
+# stays "informational" in confirmed_counts so the breakdown is truthful.
+CONTRADICTORY_NONE_BANDS = ("informational",)
+
 INCONCLUSIVE_UNIT_PENALTY = 2
 MAX_INCONCLUSIVE_PENALTY = 10
 
@@ -69,6 +78,9 @@ def _resolve_severity(finding: dict[str, Any]) -> str:
         sev = sev.value
     if isinstance(sev, str):
         sev_clean = sev.strip().lower()
+        if sev_clean == "none":
+            # SeverityBand.NONE as stored by the Evaluator ("NONE").
+            return "informational"
         if sev_clean in CVSS_BAND_PENALTIES:
             return sev_clean
     score = finding.get("cvss_score")
@@ -102,7 +114,10 @@ def compute_posture(
     """
     Compute Security Posture Score before and after verification (FEATURES.md F6).
     Formula:
-      confirmed penalties: critical 30, high 18, medium 9, low 3, informational 0
+      confirmed penalties: critical 30, high 18, medium 9, low 3, unscored 9
+      a CONFIRMED finding with band none/informational is contradictory (a
+      runtime-confirmed vulnerability always has impact) and is charged the
+      unscored penalty (9), counted in inputs.contradictory_none_count
       inconclusive penalties: 2 each, capped at 10 total
       score_before = max(0, 100 - sum(confirmed_penalties + inconclusive_penalties))
       score_after = same formula, excluding findings whose verification outcome == "fixed"
@@ -168,10 +183,17 @@ def compute_posture(
     }
 
     what_moved: list[dict[str, Any]] = []
+    contradictory_none_count = 0
 
     for cf in confirmed_findings:
         band = _resolve_severity(cf)
-        pen = UNSCORED_PENALTY if band == UNSCORED_BAND else CVSS_BAND_PENALTIES[band]
+        contradictory = band in CONTRADICTORY_NONE_BANDS
+        if contradictory:
+            contradictory_none_count += 1
+        if band == UNSCORED_BAND or contradictory:
+            pen = UNSCORED_PENALTY
+        else:
+            pen = CVSS_BAND_PENALTIES[band]
         confirmed_penalty_before += pen
         confirmed_counts_by_severity[band] = (
             confirmed_counts_by_severity.get(band, 0) + 1
@@ -199,6 +221,7 @@ def compute_posture(
                 "penalty": pen,
                 "verification_outcome": v_outcome or "unverified",
                 "is_fixed": is_fixed,
+                "contradictory_none": contradictory,
             }
         )
 
@@ -243,6 +266,7 @@ def compute_posture(
             "confirmed_counts": confirmed_counts_by_severity,
             "unscored_count": confirmed_counts_by_severity[UNSCORED_BAND],
             "unscored_penalty_each": UNSCORED_PENALTY,
+            "contradictory_none_count": contradictory_none_count,
             "inconclusive_count": len(inconclusive_findings),
             "inconclusive_penalty": inconclusive_penalty,
             "penalties_before": confirmed_penalty_before + inconclusive_penalty,

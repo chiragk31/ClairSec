@@ -265,7 +265,10 @@ WebSocket rejects missing/invalid token; widget test renders a scripted event li
 
 ```text
 penalty(finding) by CVSS band of CONFIRMED findings:
-  critical 30, high 18, medium 9, low 3, informational 0
+  critical 30, high 18, medium 9, low 3, unscored (missing band) 9
+  informational/none on a CONFIRMED finding is a contradiction (a runtime-
+  confirmed vulnerability has impact): charged the unscored 9, counted in
+  inputs.contradictory_none_count
 inconclusive findings: 2 each, capped at 10 total
 score_before = max(0, 100 - Σ penalties over confirmed + inconclusive)
 score_after  = same formula, excluding findings whose verification outcome == "fixed"

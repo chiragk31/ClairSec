@@ -68,3 +68,33 @@ def test_enum_status_from_model_dump_is_counted():
     f["verification_outcome"] = "fixed"
     p2 = compute_posture([f], test_cases=[{"category": "BOLA", "status": "executed"}])
     assert p2["after"] == 100 and p2["before"] == 82
+
+
+def test_confirmed_informational_findings_are_contradictory_and_penalised():
+    """A runtime-confirmed vulnerability with no impact is a contradiction, not a free pass."""
+    findings = [
+        {"id": "f1", "status": "confirmed", "category": "PATH_TRAVERSAL",
+         "cvss": {"severity": "NONE", "base_score": 0.0}},
+        {"id": "f2", "status": "confirmed", "category": "SECURITY_MISCONFIG",
+         "cvss": {"severity": "NONE", "base_score": 0.0}},
+    ]
+    p = compute_posture(findings, test_cases=[{"category": "PATH_TRAVERSAL", "status": "executed"}])
+    assert p["before"] == 82
+    assert p["after"] == 82
+    assert p["grade_before"] == "B"
+    assert p["inputs"]["contradictory_none_count"] == 2
+    assert all(m["penalty"] == UNSCORED_PENALTY for m in p["what_moved"])
+    assert all(m["contradictory_none"] for m in p["what_moved"])
+
+
+def test_fixed_contradictory_finding_drops_its_penalty_after():
+    findings = [{"id": "f1", "status": "confirmed", "category": "BOLA", "severity": "informational",
+                 "verification_outcome": "fixed"}]
+    p = compute_posture(findings, test_cases=[{"category": "BOLA", "status": "executed"}])
+    assert p["before"] == 91 and p["after"] == 100
+    assert p["inputs"]["contradictory_none_count"] == 1
+
+
+def test_no_contradiction_count_for_scored_findings():
+    p = compute_posture([_confirmed(severity="high")], test_cases=[{"category": "BOLA", "status": "executed"}])
+    assert p["inputs"]["contradictory_none_count"] == 0
