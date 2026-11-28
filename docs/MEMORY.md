@@ -822,7 +822,7 @@ Unverified: no real provider (OpenAI, Gemini, Groq, ...) or real key was used; p
 
 ## What the Fixer Does
 
-The Fixer takes each runtime-confirmed vulnerability, reads only the affected file from `scan_workspace/` (never the user's original project), and asks the configured LLM (using `fixer.generate_patch.v1` with schema validation and one repair retry) for a minimal unified diff. When running with the offline mock provider on the demo fixture, it uses built-in canonical diffs; otherwise, if the model cannot produce a valid patch it records a clear `no_patch_reason` for the Fix Review screen. Every proposed diff is checked by the pure-Python `PatchEngine` against path containment (`C2.1`/`C2.2`/`C2.4`), a 256 KB size cap, and `ast.parse` syntax validation before being written to `modified_workspace/` for the Verifier to re-test.
+The Fixer takes each runtime-confirmed vulnerability, reads only the affected file from `scan_workspace/` (never the user's original project), and asks the configured LLM (using `fixer.generate_patch.v2` since 2026-11-28, with schema validation and one repair round via `fixer.repair_patch.v1`) for a minimal unified diff. When running with the offline mock provider on the demo fixture, it uses built-in canonical diffs; otherwise, if the model cannot produce a valid patch it records a clear `no_patch_reason` for the Fix Review screen. Every proposed diff is checked by the pure-Python `PatchEngine` against path containment (`C2.1`/`C2.2`/`C2.4`), a 256 KB size cap, and `ast.parse` syntax validation before being written to `modified_workspace/` for the Verifier to re-test.
 
 ```text
 Date: 2026-11-28
@@ -869,6 +869,36 @@ Known limitations / unverified in this run:
     additionalProperties fix, but returned HTTP 400 (insufficient API credits); Ollama
     had no models pulled and DEEPSEEK_API_KEY was unset.
 ```
+
+## Live-scan defect fixes (2026-11-28, small local Ollama model on a user app)
+
+Observed: confirmed PATH_TRAVERSAL and SECURITY_MISCONFIG scored CVSS 0.0 / NONE (model chose
+all-NONE impacts), posture stayed 100 A, the summary said "0 of 2 were fixed and the fix was
+re-tested...", and the Fixer proposed off-target patches (CORS for a traversal).
+Fixed (commits f9b2981, b7a8aa6, e795a14, 9cc4d94):
+  - Evaluator CVSS consistency gate (`agents/evaluator/cvss_consistency.py`): model inputs that
+    contradict oracle-proven impact (per category), PR != N without credentials in the
+    reproduced request, or AV != N are replaced by the deterministic baseline;
+    `cvss.source` ("model" | "platform_baseline") + `cvss.correction_reason` stored, info event
+    emitted, additive `cvss` object in `/scans/{id}/findings`. Confirmed findings never 0.0.
+  - Posture: a CONFIRMED finding with band none/informational costs the unscored 9 points
+    (`inputs.contradictory_none_count`); FEATURES.md F6 formula updated.
+  - Report summary: `fix_sentence()` only calls verification outcome "fixed" a verified fix and
+    names unresolved / regressed / unverified / not re-tested / no applied patch.
+  - Fixer: handler + request-model/dependency + CORS/FastAPI setup excerpts from the Builder route
+    table, oracle rule/rationale, redacted reproduced exchange, category hints
+    (`fixer.generate_patch.v2`); `patch_off_target` rejection before write; one repair round
+    (`fixer.repair_patch.v1`) recorded in `patch.attempts`; Evaluator fills
+    `finding.source_locations` from the route table.
+Tests run (measured): full backend `-m "not docker and not llm"`: 539 passed, 15 deselected;
+named set (fixture_pov, evaluator, fixer, verifier, v5 posture, reports + the new files): 67 passed.
+New: test_cvss_consistency.py (7), test_posture_unscored.py (+3), test_reports.py (+7
+parametrised), test_fixer_quality.py (9). Demo fixture still BOLA medium / mass assignment
+high / misconfig high (asserted in test_cvss_consistency.py).
+Unverified: real-model Fixer quality (all Fixer tests use a scripted provider; whether a small
+model now writes correct fixes needs a live run with a capable model). One run of
+test_pdf_report_is_printed_from_html hung ~12 min and failed (KeyError 'pdf') during a
+concurrent session; it passed alone in 2.6 s. Treated as environment (Edge), not a regression.
 
 ## Do not record here
 
