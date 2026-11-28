@@ -33,24 +33,31 @@ class EventStreamClient {
     _connectWebSocket(scanId);
   }
 
+  static const _pageSize = 500;
+
+  /// Pages through every stored event after [_lastSeq]; a finished scan can hold
+  /// more than one page, and stopping at the first page hid the tail of the run.
   Future<void> _catchUpViaRest(String scanId) async {
-    if (_disposed) return;
     try {
-      final response = await apiClient.get(
-        '/api/scans/$scanId/events',
-        queryParameters: {'after_seq': _lastSeq, 'limit': 500},
-      );
-      if (response.data is List) {
+      while (!_disposed) {
+        final response = await apiClient.get(
+          '/api/scans/$scanId/events',
+          queryParameters: {'after_seq': _lastSeq, 'limit': _pageSize},
+        );
+        if (_disposed || response.data is! List) return;
         final list = response.data as List;
+        var advanced = false;
         for (final item in list) {
           if (item is Map) {
             final event = AgentEvent.fromJson(item.cast<String, dynamic>());
             if (event.seq > _lastSeq) {
               _lastSeq = event.seq;
+              advanced = true;
               _controller.add(event);
             }
           }
         }
+        if (list.length < _pageSize || !advanced) return;
       }
     } catch (_) {
       // Offline or network error handled by caller / reconnect loop

@@ -117,6 +117,10 @@ class _ScanDetailContent extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final confirmed =
         findings.where((f) => f.status == FindingStatus.confirmed).toList();
+    // Keeps the REST catch-up + WebSocket stream for this scan alive while the
+    // screen is open. Without this nothing ever fed scanEventsProvider, so the
+    // timeline, live counters and budget panel stayed empty.
+    ref.watch(scanEventStreamSubscriptionProvider(state.scanId));
     final events = ref.watch(scanEventsProvider(state.scanId));
     final liveCounters = ref.watch(scanLiveCountersProvider(state.scanId));
     final budget = ref.watch(scanBudgetProvider(state.scanId));

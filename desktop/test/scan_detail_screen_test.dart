@@ -1,5 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:desktop/models/agent_event.dart';
+import 'package:desktop/providers/event_stream_provider.dart';
+import 'package:desktop/services/event_stream_client.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:desktop/core/theme/app_theme.dart';
@@ -11,12 +16,34 @@ import 'package:desktop/providers/scan_detail_provider.dart';
 
 const _scanId = 'scan_test_001';
 
-Widget _wrap({ScanDetailState? state, List<Finding> findings = const []}) {
+/// Event client that never touches the network; tests push events through [emit].
+class _FakeEventClient extends EventStreamClient {
+  final _events = StreamController<AgentEvent>.broadcast();
+  @override
+  Stream<AgentEvent> get stream => _events.stream;
+  void emit(AgentEvent e) => _events.add(e);
+  @override
+  void dispose() {
+    _events.close();
+    super.dispose();
+  }
+}
+
+Widget _wrap({
+  ScanDetailState? state,
+  List<Finding> findings = const [],
+  _FakeEventClient? events,
+}) {
   return ProviderScope(
     overrides: [
       scanDetailProvider(_scanId).overrideWithValue(state),
       // Overridden so the widget never issues a real HTTP request in tests.
       scanFindingsProvider(_scanId).overrideWith((ref) async => findings),
+      eventStreamClientProvider(_scanId).overrideWith((ref) {
+        final c = events ?? _FakeEventClient();
+        ref.onDispose(c.dispose);
+        return c;
+      }),
     ],
     child: MaterialApp(
       theme: AppTheme.dark,
@@ -138,5 +165,29 @@ void main() {
 
     expect(find.text('Rejected item'), findsNothing);
     expect(find.text('No confirmed findings'), findsOneWidget);
+  });
+
+  // Regression: the screen read scanEventsProvider but nothing ever started the
+  // event stream subscription, so the Attack Timeline stayed on
+  // "Waiting for agent activity..." for every scan, live or finished.
+  testWidgets('streams agent events into the Attack Timeline', (tester) async {
+    final client = _FakeEventClient();
+    await tester.pumpWidget(_wrap(state: _state(), events: client));
+    await tester.pumpAndSettle();
+    expect(find.text('Waiting for agent activity...'), findsOneWidget);
+
+    client.emit(AgentEvent(
+      id: 'e1',
+      scanId: _scanId,
+      seq: 1,
+      timestamp: DateTime.utc(2026, 11, 28, 10),
+      agent: 'attacker',
+      kind: 'oracle_fired',
+      title: 'Oracle fired on GET /files/{filename}',
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Waiting for agent activity...'), findsNothing);
+    expect(find.textContaining('Oracle fired on GET /files/{filename}'), findsWidgets);
   });
 }
